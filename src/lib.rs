@@ -1,5 +1,6 @@
 //! Monitoring rules and client contracts shared by Nodeye services.
 
+pub mod activity;
 pub mod alerts;
 pub mod charts;
 pub mod commands;

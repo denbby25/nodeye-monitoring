@@ -27,9 +27,14 @@ pub fn metric_data(batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
                 "one_minute":load.one_minute,"five_minutes":load.five_minutes,"fifteen_minutes":load.fifteen_minutes
             })),
             "swap":memory(host.swap),
-            "root_disk":host.root_disk.map(|disk| json!({
-                "read_rate":disk.read_bytes_per_second,"write_rate":disk.write_bytes_per_second
-            })),
+            "root_disk":disk_rates(host.root_disk),
+            "gpus":host.gpus.into_iter().take(16).filter_map(gpu).collect::<Vec<_>>(),
+            "temperatures":host.temperatures.into_iter().take(128).filter_map(|sensor| {
+                (!sensor.id.is_empty() && sensor.id.len() <= 512 && !sensor.name.is_empty()
+                    && sensor.name.len() <= 192 && sensor.celsius.is_finite()).then(|| json!({
+                    "id":sensor.id,"name":sensor.name,"celsius":sensor.celsius
+                }))
+            }).collect::<Vec<_>>(),
             "addresses":host.addresses.into_iter().take(32).filter_map(|item| {
                 let address = item.address.parse::<std::net::IpAddr>().ok()?;
                 (item.interface.len() <= 64).then(|| json!({
@@ -43,9 +48,55 @@ pub fn metric_data(batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
         "containers":batch.containers.into_iter().map(|item| json!({
             "id":item.docker_id,"name":item.name,"cpu":item.cpu_percent,"host_cpu_percent":item.host_cpu_percent,
             "memory":memory(item.memory),"network":network(item.network),
-            "block_io":item.block_io.map(|io| json!({"read":io.read_bytes,"write":io.write_bytes}))
+            "block_io":item.block_io.map(|io| json!({"read":io.read_bytes,"write":io.write_bytes})),
+            "disk_io":disk_rates(item.disk_io)
         })).collect::<Vec<_>>()
     })
+}
+
+fn gpu(value: wire::GpuMetrics) -> Option<Value> {
+    if value.id.is_empty()
+        || value.id.len() > 128
+        || value.name.is_empty()
+        || value.name.len() > 192
+    {
+        return None;
+    }
+    let utilization = value
+        .utilization_percent
+        .filter(|v| (0.0..=100.0).contains(v));
+    let memory = value
+        .memory
+        .filter(|v| v.capacity_bytes > 0 && v.used_bytes <= v.capacity_bytes);
+    let temperature = value.temperature_celsius.filter(|v| v.is_finite());
+    let power = value.power_watts.filter(|v| v.is_finite() && *v >= 0.0);
+    let supported = [
+        (
+            wire::GpuMetric::Utilization,
+            "utilization",
+            utilization.is_some(),
+        ),
+        (wire::GpuMetric::Memory, "memory", memory.is_some()),
+        (
+            wire::GpuMetric::Temperature,
+            "temperature",
+            temperature.is_some(),
+        ),
+        (wire::GpuMetric::Power, "power", power.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(metric, name, has_reading)| {
+        (has_reading || value.supported.contains(&(metric as i32))).then_some(name)
+    })
+    .collect::<Vec<_>>();
+    if supported.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id":value.id, "name":value.name, "supported":supported,
+        "utilization_percent":utilization, "memory":self::memory(memory),
+        "temperature_celsius":temperature, "power_watts":power
+    }))
 }
 
 pub fn inventory(value: wire::InventorySnapshot) -> Value {
@@ -101,6 +152,15 @@ fn resource_list(value: Option<wire::DockerResourceList>) -> Option<Value> {
                     "gateway":(!pool.gateway.is_empty()).then_some(pool.gateway)
                 })).collect::<Vec<_>>()
             })).collect::<Vec<_>>()
+        })
+    })
+}
+
+fn disk_rates(value: Option<wire::DiskRates>) -> Option<Value> {
+    value.map(|disk| {
+        json!({
+            "read_rate":disk.read_bytes_per_second,
+            "write_rate":disk.write_bytes_per_second
         })
     })
 }

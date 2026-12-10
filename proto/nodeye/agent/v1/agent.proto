@@ -25,6 +25,7 @@ message AgentFrame {
     DockerPruneResult docker_prune_result = 10;
     UptimeResult uptime_result = 11;
     HostProcessPage host_process_page = 12;
+    ActivityHistory activity_history = 13;
   }
 }
 
@@ -43,6 +44,7 @@ message ServerFrame {
     UptimeAck uptime_ack = 11;
     ReadDockerPruneResult read_docker_prune_result = 12;
     ReadHostProcesses read_host_processes = 13;
+    ReadActivityHistory read_activity_history = 14;
   }
 }
 
@@ -82,6 +84,54 @@ enum Capability {
   CAPABILITY_DOCKER_PRUNE_JOURNAL = 14;
   CAPABILITY_HOST_PROCESSES = 15;
   CAPABILITY_HOST_PROCESS_NAME_SORT = 16;
+  CAPABILITY_ACTIVITY_HISTORY = 17;
+}
+
+message ReadActivityHistory {
+  string request_id = 1;
+  oneof query {
+    ReadProcessPeaks process_peaks = 2;
+    ReadDockerEvents docker_events = 3;
+  }
+}
+
+message ReadProcessPeaks {
+  int64 start_millis = 1;
+  int64 end_millis = 2;
+  ProcessSort metric = 3;
+}
+
+message ReadDockerEvents {}
+
+message ActivityHistory {
+  string request_id = 1;
+  // An absent result means the history could not be read.
+  oneof result {
+    ProcessPeaks process_peaks = 2;
+    DockerEvents docker_events = 3;
+  }
+}
+
+message ProcessPeaks {
+  repeated ProcessPeak rows = 1;
+}
+
+message ProcessPeak {
+  uint32 pid = 1;
+  string name = 2;
+  double value = 3;
+}
+
+message DockerEvents {
+  repeated DockerEvent rows = 1;
+}
+
+message DockerEvent {
+  int64 observed_at_millis = 1;
+  string resource_type = 2;
+  string action = 3;
+  string resource_id = 4;
+  string name = 5;
 }
 
 enum ProcessSort {
@@ -202,6 +252,33 @@ message HostMetrics {
   LoadAverages load = 7;
   MemoryMetrics swap = 8;
   DiskRates root_disk = 9;
+  repeated TemperatureSensor temperatures = 10;
+  repeated GpuMetrics gpus = 11;
+}
+
+enum GpuMetric {
+  GPU_METRIC_UNSPECIFIED = 0;
+  GPU_METRIC_UTILIZATION = 1;
+  GPU_METRIC_MEMORY = 2;
+  GPU_METRIC_TEMPERATURE = 3;
+  GPU_METRIC_POWER = 4;
+}
+
+message GpuMetrics {
+  string id = 1;
+  string name = 2;
+  optional double utilization_percent = 3;
+  MemoryMetrics memory = 4;
+  optional double temperature_celsius = 5;
+  optional double power_watts = 6;
+  // Capabilities confirmed by the collector, even when this sample has gaps.
+  repeated GpuMetric supported = 7;
+}
+
+message TemperatureSensor {
+  string id = 1;
+  string name = 2;
+  double celsius = 3;
 }
 
 message DiskRates {
@@ -259,6 +336,7 @@ message ContainerMetrics {
   optional string name = 7;
   // 0-100 across the host’s total CPU capacity.
   optional double host_cpu_percent = 8;
+  DiskRates disk_io = 9;
 }
 
 message BlockIoMetrics {

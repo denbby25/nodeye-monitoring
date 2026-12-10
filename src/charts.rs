@@ -110,6 +110,8 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
                 container["memory"]["used"],
                 sum_rates(links.clone(), "receive_rate"),
                 sum_rates(links, "transmit_rate"),
+                container["disk_io"]["read_rate"],
+                container["disk_io"]["write_rate"],
             ])
         })
         .collect();
@@ -117,6 +119,8 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
         "time": sample["observed_at"],
         "cpu": host["cpu"], "memory": host["memory"], "swap": host["swap"], "disk": root,
         "disk_io": host["root_disk"], "load": host["load"],
+        "temperatures": host["temperatures"],
+        "gpus": host["gpus"],
         "network": network, "bandwidth": bandwidth, "containers": containers,
         "docker_available":sample["docker_available"]
     })
@@ -171,5 +175,86 @@ mod tests {
             frame(&sample, None)["bandwidth"],
             json!({"receive_rate": 60.0, "transmit_rate": 11.0})
         );
+    }
+
+    #[test]
+    fn chart_frames_keep_sensor_readings_and_disk_rates_without_inventing_legacy_rates() {
+        use crate::{protocol as wire, telemetry::metric_data};
+
+        let batch = wire::MetricBatch {
+            host: Some(wire::HostMetrics {
+                temperatures: vec![wire::TemperatureSensor {
+                    id: "cpu".into(),
+                    name: "CPU".into(),
+                    celsius: -2.5,
+                }],
+                root_disk: Some(wire::DiskRates {
+                    read_bytes_per_second: 20.0,
+                    write_bytes_per_second: 30.0,
+                }),
+                ..Default::default()
+            }),
+            containers: vec![
+                wire::ContainerMetrics {
+                    docker_id: "new".into(),
+                    disk_io: Some(wire::DiskRates {
+                        read_bytes_per_second: 0.0,
+                        write_bytes_per_second: 30.0,
+                    }),
+                    ..Default::default()
+                },
+                wire::ContainerMetrics {
+                    docker_id: "legacy".into(),
+                    block_io: Some(wire::BlockIoMetrics {
+                        read_bytes: 5000,
+                        write_bytes: 1200,
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let sample = metric_data(batch, DateTime::UNIX_EPOCH);
+        let chart = frame(&sample, None);
+        assert_eq!(
+            chart["temperatures"],
+            json!([{"id":"cpu","name":"CPU","celsius":-2.5}])
+        );
+        assert_eq!(
+            chart["disk_io"],
+            json!({"read_rate":20.0,"write_rate":30.0})
+        );
+        assert_eq!(chart["containers"][0][6], 0.0);
+        assert_eq!(chart["containers"][0][7], 30.0);
+        assert!(chart["containers"][1][6].is_null());
+        assert!(chart["containers"][1][7].is_null());
+    }
+
+    #[test]
+    fn gpu_chart_frames_keep_zero_and_missing_readings_distinct() {
+        use crate::{protocol as wire, telemetry::metric_data};
+
+        let sample = |gpus| {
+            let batch = wire::MetricBatch {
+                host: Some(wire::HostMetrics {
+                    gpus,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            frame(&metric_data(batch, DateTime::UNIX_EPOCH), None)
+        };
+        assert_eq!(sample(vec![])["gpus"], json!([]));
+        let chart = sample(vec![wire::GpuMetrics {
+            id: "gpu".into(),
+            name: "GPU".into(),
+            utilization_percent: Some(0.0),
+            supported: vec![wire::GpuMetric::Temperature as i32],
+            ..Default::default()
+        }]);
+        let gpu = &chart["gpus"][0];
+        assert_eq!(gpu["utilization_percent"], 0.0);
+        assert!(gpu["temperature_celsius"].is_null());
+        assert_eq!(gpu["supported"], json!(["utilization", "temperature"]));
     }
 }

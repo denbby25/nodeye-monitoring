@@ -1,5 +1,6 @@
 //! Bounded agent sessions, live samples, and command request routing.
 
+mod activity;
 pub mod traffic;
 
 pub type LiveOwner = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -108,6 +109,8 @@ struct Link {
     process_name_sort: bool,
     process_reads: Arc<tokio::sync::Mutex<()>>,
     process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
+    activity_history: bool,
+    activity_request: Option<(Uuid, oneshot::Sender<wire::ActivityHistory>)>,
     active_prune: Option<(Uuid, oneshot::Sender<wire::DockerPruneResult>)>,
     samples: VecDeque<Arc<Value>>,
     inventory: Option<Arc<LiveInventory>>,
@@ -203,6 +206,10 @@ impl Gateway {
                     .contains(&(wire::Capability::HostProcessNameSort as i32)),
                 process_reads: Default::default(),
                 process_request: None,
+                activity_history: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ActivityHistory as i32)),
+                activity_request: None,
                 active_prune: None,
                 samples: VecDeque::new(),
                 inventory: None,

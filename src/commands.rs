@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    alerts,
+    activity, alerts,
     charts::Range,
     docker::{self, Action},
     uptime_settings,
@@ -55,6 +55,10 @@ pub enum Command {
         agent: Uuid,
         range: Range,
         probe: Option<Uuid>,
+    },
+    ActivityHistory {
+        agent: Uuid,
+        query: activity::Query,
     },
     HostProcesses {
         agent: Uuid,
@@ -159,6 +163,7 @@ impl Command {
             Self::AlertNotifications { .. } => "alert_notifications",
             Self::SaveDockerFavorite { .. } => "save_docker_favorite",
             Self::ChartHistory { .. } => "chart_history",
+            Self::ActivityHistory { .. } => "activity_history",
             Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
             Self::PruneDocker { .. } => "prune_docker",
