@@ -44,6 +44,10 @@ struct Threshold {
 }
 
 impl Settings {
+    pub fn normalize(&mut self) {
+        self.uptime.get_or_insert(true);
+    }
+
     pub fn thresholds_valid(&self) -> bool {
         [&self.cpu, &self.memory, &self.storage, &self.swap]
             .iter()
@@ -51,13 +55,62 @@ impl Settings {
     }
 }
 
+/// The alert event source in the notification feed and persisted rows.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Source {
+    Server,
+    Uptime,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "SERVER",
+            Self::Uptime => "UPTIME",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    ServerConnection,
+    Cpu,
+    Memory,
+    Swap,
+    Storage,
+    ContainerHealth,
+    ContainerRestart,
+    UptimeCheck,
+    TlsCertificate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Down,
+    Up,
+    Warning,
+}
+
 #[derive(Serialize)]
 /// Routing metadata stored alongside an alert's message.
 pub struct Details<'a> {
-    pub kind: &'a str,
-    pub state: &'a str,
+    pub kind: Category,
+    pub state: State,
     pub target_id: Uuid,
     pub monitor_kind: Option<&'a str>,
+}
+
+/// Apply inbox alert switches to saved settings, including legacy uptime defaults.
+pub fn uptime_enabled(settings: &Value) -> bool {
+    let enabled = |value: &Value| {
+        value
+            .as_bool()
+            .or_else(|| value.as_i64().map(|value| value != 0))
+    };
+    enabled(&settings["enabled"]).unwrap_or(false) && enabled(&settings["uptime"]).unwrap_or(true)
 }
 
 /// Normalize the message shared by the inbox and push delivery.
@@ -152,16 +205,16 @@ enum ConditionAlert {
 }
 
 pub struct ServerAlert {
-    pub kind: &'static str,
-    pub state: &'static str,
+    pub kind: Category,
+    pub state: State,
     pub message: String,
 }
 
 impl ConditionAlert {
-    fn resource_state(&self) -> &'static str {
+    fn resource_state(&self) -> State {
         match self {
-            Self::Problem => "warning",
-            Self::Recovery => "up",
+            Self::Problem => State::Warning,
+            Self::Recovery => State::Up,
         }
     }
 
@@ -343,15 +396,15 @@ impl ServerState {
             {
                 Some(ConditionAlert::Problem) => {
                     messages.push(ServerAlert {
-                        kind: "server_connection",
-                        state: "down",
+                        kind: Category::ServerConnection,
+                        state: State::Down,
                         message: format!("{} is offline", server.name),
                     });
                 }
                 Some(ConditionAlert::Recovery) => {
                     messages.push(ServerAlert {
-                        kind: "server_connection",
-                        state: "up",
+                        kind: Category::ServerConnection,
+                        state: State::Up,
                         message: format!("{} is back online", server.name),
                     });
                 }
@@ -410,21 +463,21 @@ impl ServerState {
                 &settings.cpu,
                 host["cpu"].as_f64(),
                 "CPU",
-                "cpu",
+                Category::Cpu,
             ),
             (
                 &mut self.memory,
                 &settings.memory,
                 used_percentage(&host["memory"]),
                 "memory",
-                "memory",
+                Category::Memory,
             ),
             (
                 &mut self.swap,
                 &settings.swap,
                 used_percentage(&host["swap"]),
                 "swap",
-                "swap",
+                Category::Swap,
             ),
         ] {
             if let Some((alert, value)) = state.threshold(day, at, value, rule) {
@@ -447,7 +500,7 @@ impl ServerState {
                     state.threshold(day, at, used_percentage(disk), &settings.storage)
                 {
                     messages.push(ServerAlert {
-                        kind: "storage",
+                        kind: Category::Storage,
                         state: alert.resource_state(),
                         message: alert
                             .usage_message(format_args!("{name} storage at {path}"), value),
@@ -502,15 +555,15 @@ impl ServerState {
             {
                 Some(ConditionAlert::Problem) => {
                     messages.push(ServerAlert {
-                        kind: "container_health",
-                        state: "down",
+                        kind: Category::ContainerHealth,
+                        state: State::Down,
                         message: format!("Container {label} on {name} is unhealthy"),
                     });
                 }
                 Some(ConditionAlert::Recovery) => {
                     messages.push(ServerAlert {
-                        kind: "container_health",
-                        state: "up",
+                        kind: Category::ContainerHealth,
+                        state: State::Up,
                         message: format!("Container {label} on {name} is healthy again"),
                     });
                 }
@@ -530,8 +583,8 @@ impl ServerState {
                     && day.due(&mut state.restart_alert, settings.container_restart)
                 {
                     messages.push(ServerAlert {
-                        kind: "container_restart",
-                        state: "warning",
+                        kind: Category::ContainerRestart,
+                        state: State::Warning,
                         message: format!("Container {label} on {name} restarted automatically"),
                     });
                 }
@@ -754,7 +807,7 @@ mod tests {
         }
         assert_eq!(
             (messages[0].kind, messages[0].state),
-            ("container_health", "down")
+            (Category::ContainerHealth, State::Down)
         );
         assert_eq!(
             messages[1].message,
@@ -861,4 +914,12 @@ mod tests {
         assert!(saved.ends_with(' '));
         assert_eq!(notification_message(&"😀".repeat(256)).len(), 1024);
     }
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Filters {
+    pub search: Option<String>,
+    pub source: Option<Source>,
+    pub after: Option<String>,
 }

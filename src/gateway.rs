@@ -1,0 +1,909 @@
+//! Bounded agent sessions, live samples, and command request routing.
+
+pub mod traffic;
+
+pub type LiveOwner = Arc<dyn Fn() -> bool + Send + Sync>;
+
+use traffic::GrpcTraffic;
+pub use traffic::{AgentResponseStream, GrpcTrafficTotals};
+
+use crate::telemetry::{inventory, metric_data, when};
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use http::StatusCode;
+use prost_types::Timestamp;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tonic::Status;
+use uuid::Uuid;
+
+use crate::{
+    operation_stream,
+    protocol::{self as wire, ServerFrame, server_frame::Payload as ServerPayload},
+};
+
+#[derive(Debug)]
+pub struct Problem(pub StatusCode, pub &'static str, pub &'static str);
+
+impl Problem {
+    pub const LIMITED: Self = Self(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "Too many requests. Try again shortly.",
+    );
+    pub const UNAVAILABLE: Self = Self(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "The service is temporarily unavailable.",
+    );
+    pub const OFFLINE: Self = Self(
+        StatusCode::CONFLICT,
+        "agent_offline",
+        "The agent is offline or busy.",
+    );
+}
+
+pub const OUTCOME_UNKNOWN: Problem = Problem(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "prune_outcome_unknown",
+    "The agent did not confirm the prune result. Check Docker inventory before trying again.",
+);
+
+pub const IN_PROGRESS: Problem = Problem(
+    StatusCode::CONFLICT,
+    "prune_in_progress",
+    "Docker pruning is already in progress on this server.",
+);
+
+const MAX_HISTORY_SAMPLES: usize = 120;
+const HISTORY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub struct Gateway {
+    live_owner: Option<LiveOwner>,
+    latest_only: bool,
+    agents: Mutex<HashMap<Uuid, Link>>,
+    logs: Mutex<HashMap<(Uuid, Uuid), mpsc::Sender<Value>>>,
+    operation_streams: operation_stream::OperationStreams,
+    image_checks: Mutex<HashMap<(Uuid, Uuid), oneshot::Sender<wire::ImageCheckResult>>>,
+}
+
+struct PendingHistory {
+    id: Uuid,
+    sender: mpsc::Sender<wire::MetricHistoryChunk>,
+    remaining_chunks: usize,
+}
+
+struct HistoryRead<'a> {
+    gateway: &'a Gateway,
+    agent: Uuid,
+    id: Uuid,
+}
+
+impl Drop for HistoryRead<'_> {
+    fn drop(&mut self) {
+        self.gateway.finish_history(self.agent, self.id);
+    }
+}
+
+struct Link {
+    commands: mpsc::Sender<Result<ServerFrame, Status>>,
+    cancelled: watch::Sender<bool>,
+    traffic: Arc<GrpcTraffic>,
+    controls: bool,
+    recreate: bool,
+    remove_containers: bool,
+    history: bool,
+    history_request: Option<PendingHistory>,
+    prune: bool,
+    image_checks: bool,
+    uptime: bool,
+    uptime_push_url: Option<String>,
+    host_processes: bool,
+    process_name_sort: bool,
+    process_reads: Arc<tokio::sync::Mutex<()>>,
+    process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
+    active_prune: Option<(Uuid, oneshot::Sender<wire::DockerPruneResult>)>,
+    samples: VecDeque<Arc<Value>>,
+    inventory: Option<Arc<LiveInventory>>,
+}
+
+pub struct LiveInventory {
+    pub data: Value,
+    pub resource_revision: Uuid,
+}
+
+impl Link {
+    fn docker_available(&self) -> bool {
+        self.samples
+            .back()
+            .is_some_and(|sample| sample["docker_available"] == true)
+    }
+
+    fn inventory(&self) -> Option<&Arc<LiveInventory>> {
+        (self.docker_available() && !*self.cancelled.borrow())
+            .then_some(self.inventory.as_ref())
+            .flatten()
+    }
+}
+
+impl Gateway {
+    pub fn hosted(live_owner: Option<LiveOwner>) -> Self {
+        Self {
+            live_owner,
+            latest_only: true,
+            ..Self::default()
+        }
+    }
+
+    fn require_live_owner(&self) -> Result<(), Problem> {
+        if self.live_owner.as_ref().is_some_and(|valid| !valid()) {
+            return Err(Problem::UNAVAILABLE);
+        }
+        Ok(())
+    }
+
+    pub fn register(
+        &self,
+        agent: Uuid,
+        hello: &wire::AgentHello,
+        commands: mpsc::Sender<Result<ServerFrame, Status>>,
+        cancelled: watch::Sender<bool>,
+        traffic: Arc<GrpcTraffic>,
+    ) -> Result<(), Status> {
+        let mut agents = self.agents.lock().expect("agent registry");
+        if agents.contains_key(&agent) {
+            return Err(Status::already_exists(
+                "this enrollment already has an active connection",
+            ));
+        }
+        agents.insert(
+            agent,
+            Link {
+                commands,
+                cancelled,
+                traffic,
+                controls: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ContainerLifecycle as i32)),
+                recreate: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ContainerRecreate as i32)),
+                remove_containers: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ContainerRemove as i32)),
+                history: hello
+                    .capabilities
+                    .contains(&(wire::Capability::MetricHistory as i32)),
+                history_request: None,
+                prune: hello
+                    .capabilities
+                    .contains(&(wire::Capability::DockerPrune as i32)),
+                image_checks: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ImageUpdateCheck as i32)),
+                uptime: hello
+                    .capabilities
+                    .contains(&(wire::Capability::Uptime as i32)),
+                uptime_push_url: hello
+                    .uptime_push_url
+                    .as_ref()
+                    .filter(|url| crate::uptime_settings::valid_push_url(url))
+                    .cloned(),
+                host_processes: hello
+                    .capabilities
+                    .contains(&(wire::Capability::HostProcesses as i32)),
+                process_name_sort: hello
+                    .capabilities
+                    .contains(&(wire::Capability::HostProcessNameSort as i32)),
+                process_reads: Default::default(),
+                process_request: None,
+                active_prune: None,
+                samples: VecDeque::new(),
+                inventory: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn grpc_traffic(&self, id: Uuid) -> Option<GrpcTrafficTotals> {
+        let agents = self.agents.lock().expect("agent registry");
+        let link = agents.get(&id)?;
+        (!*link.cancelled.borrow()).then(|| link.traffic.totals())
+    }
+
+    pub fn online_agent_traffic(&self, ids: &[Uuid]) -> (i32, GrpcTrafficTotals) {
+        let agents = self.agents.lock().expect("agent registry");
+        let mut totals = GrpcTrafficTotals::default();
+        let mut count = 0;
+        for id in ids {
+            if let Some(link) = agents.get(id).filter(|link| !*link.cancelled.borrow()) {
+                count += 1;
+                let traffic = link.traffic.totals();
+                totals.received_bytes =
+                    totals.received_bytes.saturating_add(traffic.received_bytes);
+                totals.sent_bytes = totals.sent_bytes.saturating_add(traffic.sent_bytes);
+            }
+        }
+        (count, totals)
+    }
+
+    pub fn uptime_agents(&self) -> Vec<Uuid> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .iter()
+            .filter_map(|(id, link)| (link.uptime && !*link.cancelled.borrow()).then_some(*id))
+            .collect()
+    }
+
+    pub fn uptime_push_url(&self, id: Uuid) -> Option<String> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)?
+            .uptime_push_url
+            .clone()
+    }
+
+    pub fn inventory(&self, agent: Uuid) -> Option<Arc<LiveInventory>> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)?
+            .inventory()
+            .cloned()
+    }
+
+    pub fn known_inventory(&self, agent: Uuid) -> Option<Arc<LiveInventory>> {
+        let agents = self.agents.lock().expect("agent registry");
+        let link = agents.get(&agent)?;
+        if *link.cancelled.borrow() {
+            return None;
+        }
+        link.inventory.clone()
+    }
+
+    pub fn inventories(&self) -> Vec<(Uuid, Arc<LiveInventory>)> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .iter()
+            .filter_map(|(id, link)| Some((*id, link.inventory()?.clone())))
+            .collect()
+    }
+
+    pub fn record_inventory(&self, agent: Uuid, snapshot: wire::InventorySnapshot) {
+        let data = inventory(snapshot);
+        if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent) {
+            let resource_revision = link
+                .inventory
+                .as_ref()
+                .filter(|last| last.data["resources"] == data["resources"])
+                .map_or_else(Uuid::new_v4, |last| last.resource_revision);
+            link.inventory = Some(Arc::new(LiveInventory {
+                data,
+                resource_revision,
+            }));
+        }
+    }
+
+    pub fn samples(&self, agent: Uuid) -> Vec<Arc<Value>> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .map(|link| link.samples.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn latest_with_inventory(
+        &self,
+        agent: Uuid,
+    ) -> Option<(Arc<Value>, Option<Arc<LiveInventory>>)> {
+        let agents = self.agents.lock().expect("agent registry");
+        let link = agents.get(&agent)?;
+        Some((link.samples.back()?.clone(), link.inventory().cloned()))
+    }
+
+    pub fn latest(&self, agent: Uuid) -> Option<Arc<Value>> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)?
+            .samples
+            .back()
+            .cloned()
+    }
+
+    pub fn hosts(&self, selection: Option<&[Uuid]>) -> HashMap<Uuid, Option<Arc<Value>>> {
+        let agents = self.agents.lock().expect("agent registry");
+        let sample = |link: &Link| link.samples.back().cloned();
+        if let Some(ids) = selection {
+            ids.iter()
+                .filter_map(|id| Some((*id, sample(agents.get(id)?))))
+                .collect()
+        } else {
+            agents
+                .iter()
+                .map(|(id, link)| (*id, sample(link)))
+                .collect()
+        }
+    }
+
+    pub fn hosts_matching(&self, search: &str) -> Vec<Uuid> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .iter()
+            .filter_map(|(id, link)| {
+                let address_matches = link.samples.back().is_some_and(|sample| {
+                    sample["host"]["addresses"][0]["address"]
+                        .as_str()
+                        .is_some_and(|address| address.contains(search))
+                });
+                let name_matches = link.inventory().is_some_and(|inventory| {
+                    inventory.data["docker_host"]["name"]
+                        .as_str()
+                        .is_some_and(|name| name.to_lowercase().contains(search))
+                });
+                (address_matches || name_matches).then_some(*id)
+            })
+            .collect()
+    }
+
+    pub fn record(&self, agent: Uuid, sample: Value) {
+        if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent) {
+            let capacity = if self.latest_only { 1 } else { 60 };
+            if link.samples.len() == capacity {
+                link.samples.pop_front();
+            }
+            link.samples.push_back(Arc::new(sample));
+        }
+    }
+
+    pub fn online(&self) -> HashSet<Uuid> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub fn controls(&self, id: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .is_some_and(|link| link.controls)
+    }
+
+    pub fn recreate(&self, id: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .is_some_and(|link| link.recreate && link.controls)
+    }
+
+    pub fn remove_containers(&self, id: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .is_some_and(|link| link.remove_containers && link.controls)
+    }
+
+    pub fn can_check_images(&self, id: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .is_some_and(|link| link.image_checks && link.docker_available())
+    }
+
+    pub async fn check_image(
+        &self,
+        agent: Uuid,
+        docker_id: &str,
+    ) -> Option<wire::ImageCheckResult> {
+        if !self.can_check_images(agent) {
+            return None;
+        }
+        let id = Uuid::new_v4();
+        let (sender, receiver) = oneshot::channel();
+        self.image_checks
+            .lock()
+            .expect("pending image checks")
+            .insert((agent, id), sender);
+        let request = ServerPayload::CheckImage(wire::CheckImageUpdate {
+            request_id: id.to_string(),
+            expected_docker_id: docker_id.to_owned(),
+            deadline: Some(Timestamp::from(
+                std::time::SystemTime::now() + Duration::from_secs(15),
+            )),
+        });
+        let result = if self.send(agent, request).is_ok() {
+            tokio::time::timeout(Duration::from_secs(17), receiver)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        self.image_checks
+            .lock()
+            .expect("pending image checks")
+            .remove(&(agent, id));
+        result.filter(|result| result.docker_id == docker_id && result.error.is_none())
+    }
+
+    pub fn finish_image_check(&self, agent: Uuid, result: wire::ImageCheckResult) {
+        if let Ok(id) = Uuid::parse_str(&result.request_id)
+            && let Some(sender) = self
+                .image_checks
+                .lock()
+                .expect("pending image checks")
+                .remove(&(agent, id))
+        {
+            let _ = sender.send(result);
+        }
+    }
+
+    pub fn can_prune(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| link.prune)
+    }
+
+    pub fn prune_in_progress(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .and_then(|link| link.active_prune.as_ref())
+            .is_some_and(|(_, sender)| !sender.is_closed())
+    }
+
+    pub fn start_prune(
+        &self,
+        agent: Uuid,
+        id: Uuid,
+        options: wire::DockerPrune,
+    ) -> Result<oneshot::Receiver<wire::DockerPruneResult>, Problem> {
+        self.require_live_owner()?;
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut agents = self.agents.lock().expect("agent registry");
+            let link = agents.get_mut(&agent).ok_or(Problem::OFFLINE)?;
+            if !link.prune {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to prune Docker.",
+                ));
+            }
+            if link
+                .active_prune
+                .as_ref()
+                .is_some_and(|(_, sender)| !sender.is_closed())
+            {
+                return Err(IN_PROGRESS);
+            }
+            if !link.docker_available() {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "docker_unavailable",
+                    "Docker inventory is unavailable on this server.",
+                ));
+            }
+            link.commands
+                .try_send(Ok(ServerFrame {
+                    payload: Some(ServerPayload::PruneDocker(options)),
+                }))
+                .map_err(|_| Problem::OFFLINE)?;
+            link.active_prune = Some((id, sender));
+        }
+        log::info!("Dispatched Docker prune {id} to agent {agent}");
+        Ok(receiver)
+    }
+
+    pub async fn wait_for_prune(
+        &self,
+        agent: Uuid,
+        id: Uuid,
+        receiver: oneshot::Receiver<wire::DockerPruneResult>,
+    ) -> Result<wire::DockerPruneResult, Problem> {
+        if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(95), receiver).await {
+            let completed = result.steps.iter().filter(|step| step.completed).count();
+            if result.rejection.is_empty() && completed == result.steps.len() && completed > 0 {
+                log::info!("Docker prune {id} on agent {agent} completed ({completed} steps)");
+            } else {
+                log::warn!(
+                    "Docker prune {id} on agent {agent} reported {completed} completed steps"
+                );
+            }
+            return Ok(result);
+        }
+        let mut agents = self.agents.lock().expect("agent registry");
+        if let Some(link) = agents.get_mut(&agent)
+            && link
+                .active_prune
+                .as_ref()
+                .is_some_and(|pending| pending.0 == id)
+        {
+            link.active_prune = None;
+        }
+        drop(agents);
+        log::warn!("Docker prune {id} on agent {agent} did not report a result");
+        Err(OUTCOME_UNKNOWN)
+    }
+
+    pub fn finish_prune(&self, agent: Uuid, result: wire::DockerPruneResult) {
+        let Ok(id) = Uuid::parse_str(&result.request_id) else {
+            return;
+        };
+        let mut agents = self.agents.lock().expect("agent registry");
+        if let Some(link) = agents.get_mut(&agent)
+            && link
+                .active_prune
+                .as_ref()
+                .is_some_and(|pending| pending.0 == id)
+            && let Some((_, sender)) = link.active_prune.take()
+        {
+            let _ = sender.send(result);
+        }
+    }
+
+    pub async fn history(
+        &self,
+        agent: Uuid,
+        start: i64,
+        end: i64,
+        step: u32,
+        logical_cpus: Option<u32>,
+    ) -> Result<Vec<Value>, Problem> {
+        let id = Uuid::new_v4();
+        let (sender, mut receiver) = mpsc::channel(8);
+        {
+            let mut agents = self.agents.lock().expect("agent registry");
+            let link = agents
+                .get_mut(&agent)
+                .filter(|link| !*link.cancelled.borrow())
+                .ok_or(Problem::OFFLINE)?;
+            if !link.history {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to load its stored metrics.",
+                ));
+            }
+            if link.history_request.is_some() {
+                return Err(Problem(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "history_busy",
+                    "This agent is already loading history. Try again shortly.",
+                ));
+            }
+            link.commands
+                .try_send(Ok(ServerFrame {
+                    payload: Some(ServerPayload::ReadMetricHistory(wire::ReadMetricHistory {
+                        request_id: id.to_string(),
+                        start_millis: start,
+                        end_millis: end,
+                        step_seconds: step,
+                    })),
+                }))
+                .map_err(|_| Problem::OFFLINE)?;
+            link.history_request = Some(PendingHistory {
+                id,
+                sender,
+                remaining_chunks: MAX_HISTORY_SAMPLES + 1,
+            });
+        }
+        let _read = HistoryRead {
+            gateway: self,
+            agent,
+            id,
+        };
+        let response = tokio::time::timeout(HISTORY_RESPONSE_TIMEOUT, async {
+            let mut frames = Vec::new();
+            while let Some(chunk) = receiver.recv().await {
+                if chunk.failed {
+                    break;
+                }
+                if chunk.done {
+                    return Some(frames);
+                }
+                let sample = chunk.sample?;
+                let observed = when(sample.observed_at)?;
+                if frames.len() >= MAX_HISTORY_SAMPLES
+                    || !(start..end).contains(&observed.timestamp_millis())
+                {
+                    return None;
+                }
+                frames.push(crate::charts::frame(
+                    &metric_data(sample, observed),
+                    logical_cpus,
+                ));
+            }
+            None
+        })
+        .await;
+        if response.is_err() {
+            log::warn!("Agent {agent} metric history request {id} timed out for step {step}s");
+        }
+        response.ok().flatten().ok_or(Problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "history_unavailable",
+            "The agent could not load its stored metrics. Try again shortly.",
+        ))
+    }
+
+    pub fn finish_history(&self, agent: Uuid, id: Uuid) {
+        let mut agents = self.agents.lock().expect("agent registry");
+        if let Some(link) = agents.get_mut(&agent)
+            && link
+                .history_request
+                .as_ref()
+                .is_some_and(|pending| pending.id == id)
+        {
+            link.history_request = None;
+        }
+    }
+
+    pub fn history_sender(
+        &self,
+        agent: Uuid,
+        chunk: &wire::MetricHistoryChunk,
+    ) -> Option<(Uuid, mpsc::Sender<wire::MetricHistoryChunk>)> {
+        let id = Uuid::parse_str(&chunk.request_id).ok()?;
+        let mut agents = self.agents.lock().expect("agent registry");
+        let pending = agents.get_mut(&agent)?.history_request.as_mut()?;
+        if pending.id != id || pending.remaining_chunks == 0 || pending.sender.is_closed() {
+            return None;
+        }
+        pending.remaining_chunks = if chunk.done || chunk.failed {
+            0
+        } else {
+            pending.remaining_chunks - 1
+        };
+        Some((id, pending.sender.clone()))
+    }
+
+    pub fn disconnect(&self, id: Uuid) {
+        if let Some(link) = self.agents.lock().expect("agent registry").get(&id) {
+            link.cancelled.send_replace(true);
+        }
+    }
+
+    pub fn send(&self, id: Uuid, payload: ServerPayload) -> Result<(), Problem> {
+        self.require_live_owner()?;
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .filter(|link| !self.latest_only || !*link.cancelled.borrow())
+            .ok_or(Problem::OFFLINE)?
+            .commands
+            .try_send(Ok(ServerFrame {
+                payload: Some(payload),
+            }))
+            .map_err(|_| Problem::OFFLINE)
+    }
+
+    pub fn open_logs(
+        &self,
+        agent: Uuid,
+        stream: Uuid,
+        docker_id: String,
+        events: mpsc::Sender<Value>,
+    ) -> Result<(), Problem> {
+        self.logs
+            .lock()
+            .expect("log registry")
+            .insert((agent, stream), events);
+        if let Err(error) = self.send(
+            agent,
+            ServerPayload::OpenLogs(wire::OpenContainerLogs {
+                stream_id: stream.to_string(),
+                expected_docker_id: docker_id,
+                tail_lines: 100,
+                follow: true,
+                resume_after: None,
+            }),
+        ) {
+            self.logs
+                .lock()
+                .expect("log registry")
+                .remove(&(agent, stream));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn watch_operation(&self, id: Uuid, socket: Uuid, sender: mpsc::Sender<Value>) -> bool {
+        self.operation_streams.watch(id, socket, sender)
+    }
+
+    pub fn close_operation(&self, id: Uuid, socket: Uuid) {
+        self.operation_streams.close(id, socket);
+    }
+
+    pub fn record_operation(&self, id: Uuid, sequence: u64, event: operation_stream::Event) {
+        self.operation_streams.publish(id, sequence, event);
+    }
+
+    pub fn close_logs(&self, agent: Uuid, stream: Uuid) {
+        self.logs
+            .lock()
+            .expect("log registry")
+            .remove(&(agent, stream));
+        let _ = self.send(
+            agent,
+            ServerPayload::CloseLogs(wire::CloseContainerLogs {
+                stream_id: stream.to_string(),
+            }),
+        );
+    }
+
+    pub fn accept_log(&self, agent: Uuid, value: wire::ContainerLogEvent) {
+        if let (Ok(id), Some(event)) = (Uuid::parse_str(&value.stream_id), value.event) {
+            match event {
+                        wire::container_log_event::Event::Chunk(chunk) => {
+                            if let Some(output) = chunk.output {
+                                let bytes = &output.data[..output.data.len().min(8192)];
+                                self.log(agent, id, json!({
+                                    "type":"log.chunk","stream":id,"time":when(chunk.observed_at),
+                                    "channel":output.channel,"text":String::from_utf8_lossy(bytes)
+                                }), false);
+                            }
+                        }
+                        wire::container_log_event::Event::End(end) => self.log(agent, id,
+                            json!({"type":"log.end","stream":id,"error":end.error.map(|error|error.message)}), true),
+                    }
+        }
+    }
+
+    fn log(&self, agent: Uuid, stream: Uuid, event: Value, ended: bool) {
+        let mut logs = self.logs.lock().expect("log registry");
+        let queued = logs
+            .get(&(agent, stream))
+            .map(|sender| sender.try_send(event));
+        if ended || queued.as_ref().is_some_and(Result::is_err) {
+            if queued.is_some() && !ended {
+                // End a lagging stream and keep log pressure away from telemetry and control.
+                if let Some(sender) = logs.remove(&(agent, stream)) {
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), sender.send(json!({
+                            "type":"log.end","stream":stream,"error":"Log consumer fell behind. Reopen logs to continue."
+                        }))).await;
+                    });
+                }
+                drop(logs);
+                self.close_logs(agent, stream);
+            } else {
+                logs.remove(&(agent, stream));
+            }
+        }
+    }
+
+    pub fn remove(&self, agent: Uuid) {
+        let mut agents = self.agents.lock().expect("agent registry");
+        let mut logs = self.logs.lock().expect("log registry");
+        logs.retain(|(id, stream), sender| {
+            if *id != agent {
+                return true;
+            }
+            let _ = sender
+                .try_send(json!({"type":"log.end","stream":stream,"error":"Agent disconnected."}));
+            false
+        });
+        agents.remove(&agent);
+    }
+}
+
+use crate::docker::ProcessSort as Sort;
+
+const PROCESS_SAMPLE_FAILED: Problem = Problem(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "process_sample_failed",
+    "The agent could not read the process list.",
+);
+
+impl Gateway {
+    pub async fn read_host_processes(
+        &self,
+        agent: Uuid,
+        sort: Sort,
+        page: u32,
+        refresh: bool,
+    ) -> Result<(wire::HostProcessPage, bool), Problem> {
+        let (reads, name_sort_available) = {
+            let agents = self.agents.lock().expect("agent registry");
+            let link = agents
+                .get(&agent)
+                .filter(|link| !*link.cancelled.borrow())
+                .ok_or(Problem::OFFLINE)?;
+            if !link.host_processes {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to view host processes.",
+                ));
+            }
+            (Arc::clone(&link.process_reads), link.process_name_sort)
+        };
+        // Multiple consoles can read pages from the same agent snapshot in order.
+        let _read = tokio::time::timeout(Duration::from_secs(2), reads.lock())
+            .await
+            .map_err(|_| Problem::LIMITED)?;
+
+        let id = Uuid::new_v4();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut agents = self.agents.lock().expect("agent registry");
+            let link = agents
+                .get_mut(&agent)
+                .filter(|link| {
+                    !*link.cancelled.borrow() && Arc::ptr_eq(&link.process_reads, &reads)
+                })
+                .ok_or(Problem::OFFLINE)?;
+            if link
+                .process_request
+                .as_ref()
+                .is_some_and(|(_, sender)| !sender.is_closed())
+            {
+                return Err(Problem::OFFLINE);
+            }
+            let sort = match sort {
+                Sort::Name if name_sort_available => wire::ProcessSort::Name,
+                Sort::Name | Sort::Cpu => wire::ProcessSort::Cpu,
+                Sort::Memory => wire::ProcessSort::Memory,
+            };
+            link.commands
+                .try_send(Ok(ServerFrame {
+                    payload: Some(ServerPayload::ReadHostProcesses(wire::ReadHostProcesses {
+                        request_id: id.to_string(),
+                        sort: sort.into(),
+                        page,
+                        refresh,
+                    })),
+                }))
+                .map_err(|_| Problem::OFFLINE)?;
+            link.process_request = Some((id, sender));
+        }
+        let response = tokio::time::timeout(Duration::from_secs(7), receiver)
+            .await
+            .map_err(|_| PROCESS_SAMPLE_FAILED)?
+            .map_err(|_| Problem::OFFLINE)?;
+        if response.failed {
+            return Err(PROCESS_SAMPLE_FAILED);
+        }
+        Ok((response, name_sort_available))
+    }
+
+    pub fn finish_host_processes(&self, agent: Uuid, page: wire::HostProcessPage) {
+        let Ok(id) = Uuid::parse_str(&page.request_id) else {
+            return;
+        };
+        let mut agents = self.agents.lock().expect("agent registry");
+        if let Some(link) = agents.get_mut(&agent)
+            && link
+                .process_request
+                .as_ref()
+                .is_some_and(|pending| pending.0 == id)
+            && let Some((_, sender)) = link.process_request.take()
+        {
+            let _ = sender.send(page);
+        }
+    }
+}

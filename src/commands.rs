@@ -1,0 +1,348 @@
+//! Versioned monitoring commands and subscription requests.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    alerts,
+    charts::Range,
+    docker::{self, Action},
+    uptime_settings,
+};
+
+pub const MAX_COMMAND_BYTES: usize = 160 * 1024;
+
+#[derive(Deserialize)]
+pub struct Request<Local> {
+    pub id: Uuid,
+    #[serde(flatten)]
+    pub command: Operation<Local>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Operation<Local> {
+    Monitoring(Command),
+    Local(Local),
+}
+
+pub fn invalid_request() -> Value {
+    json!({"type":"error","code":"invalid_request","message":"Expected a request with a UUID and a valid operation."})
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Subscribe {
+        view: View,
+    },
+    WidgetSnapshot,
+    AlertNotifications {
+        after: Option<String>,
+        agent: Option<Uuid>,
+        search: Option<String>,
+        source: Option<alerts::Source>,
+        #[serde(default)]
+        mark_seen: bool,
+        include_servers: Option<bool>,
+    },
+    SaveDockerFavorite {
+        agent: Uuid,
+        favorite: bool,
+    },
+    ChartHistory {
+        agent: Uuid,
+        range: Range,
+        probe: Option<Uuid>,
+    },
+    HostProcesses {
+        agent: Uuid,
+        sort: docker::ProcessSort,
+        page: u32,
+        #[serde(default)]
+        refresh: bool,
+    },
+    DockerInventory {
+        agent: Uuid,
+        kind: docker::Inventory,
+    },
+    PruneDocker {
+        agent: Uuid,
+        options: docker::PruneOptions,
+    },
+    PrepareServer,
+    AddServer {
+        name: String,
+    },
+    SaveServer {
+        agent: Uuid,
+        name: String,
+    },
+    ReplaceEnrollmentToken {
+        agent: Uuid,
+    },
+    UpdateServer {
+        agent: Uuid,
+        name: String,
+        enabled: bool,
+        priority: Option<i32>,
+    },
+    RemoveServer {
+        agent: Uuid,
+    },
+    SaveProbe(Box<ProbeEdit>),
+    SetProbeEnabled {
+        probe: Uuid,
+        enabled: bool,
+    },
+    SetProbesEnabled {
+        probes: Vec<Uuid>,
+        enabled: bool,
+    },
+    UptimeDockerTargets {
+        agent: Uuid,
+    },
+    UptimeChart {
+        probe: Uuid,
+        range: crate::uptime_history::Range,
+    },
+    ClearUptimeEvents {
+        probe: Option<Uuid>,
+    },
+    RemoveProbe {
+        probe: Uuid,
+    },
+    AlertSettings,
+    SaveAlertSettings {
+        settings: alerts::Settings,
+    },
+    TimeZones,
+    SaveAutoUpdates {
+        agent: Uuid,
+        settings: docker::AutoUpdates,
+    },
+    OpenLogs {
+        agent: Uuid,
+        container: String,
+        stream: Uuid,
+    },
+    CloseLogs {
+        stream: Uuid,
+    },
+    PullImage {
+        agent: Uuid,
+        image: String,
+        tag: String,
+    },
+    OperationStatus {
+        ids: Vec<Uuid>,
+    },
+    WatchOperation {
+        operation: Uuid,
+    },
+    CloseOperation {
+        operation: Uuid,
+    },
+    ContainerAction {
+        agent: Uuid,
+        container: String,
+        action: Action,
+    },
+}
+
+impl Command {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Subscribe { .. } => "subscribe",
+            Self::WidgetSnapshot => "widget_snapshot",
+            Self::AlertNotifications { .. } => "alert_notifications",
+            Self::SaveDockerFavorite { .. } => "save_docker_favorite",
+            Self::ChartHistory { .. } => "chart_history",
+            Self::HostProcesses { .. } => "host_processes",
+            Self::DockerInventory { .. } => "docker_inventory",
+            Self::PruneDocker { .. } => "prune_docker",
+            Self::PrepareServer => "prepare_server",
+            Self::AddServer { .. } => "add_server",
+            Self::SaveServer { .. } => "save_server",
+            Self::ReplaceEnrollmentToken { .. } => "replace_enrollment_token",
+            Self::UpdateServer { .. } => "update_server",
+            Self::RemoveServer { .. } => "remove_server",
+            Self::SaveProbe(_) => "save_probe",
+            Self::SetProbeEnabled { .. } => "set_probe_enabled",
+            Self::SetProbesEnabled { .. } => "set_probes_enabled",
+            Self::UptimeDockerTargets { .. } => "uptime_docker_targets",
+            Self::UptimeChart { .. } => "uptime_chart",
+            Self::ClearUptimeEvents { .. } => "clear_uptime_events",
+            Self::RemoveProbe { .. } => "remove_probe",
+            Self::AlertSettings => "alert_settings",
+            Self::SaveAlertSettings { .. } => "save_alert_settings",
+            Self::TimeZones => "time_zones",
+            Self::SaveAutoUpdates { .. } => "save_auto_updates",
+            Self::OpenLogs { .. } => "open_logs",
+            Self::CloseLogs { .. } => "close_logs",
+            Self::PullImage { .. } => "pull_image",
+            Self::OperationStatus { .. } => "operation_status",
+            Self::WatchOperation { .. } => "watch_operation",
+            Self::CloseOperation { .. } => "close_operation",
+            Self::ContainerAction { .. } => "container_action",
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeServer {
+    pub agent: Option<Uuid>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeEdit {
+    pub probe: Option<Uuid>,
+    pub server: Option<ProbeServer>,
+    pub name: String,
+    pub target: String,
+    pub interval_seconds: i32,
+    pub enabled: bool,
+    pub settings: Option<uptime_settings::Settings>,
+    pub maintenance: Option<bool>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(tag = "page", rename_all = "snake_case", deny_unknown_fields)]
+pub enum View {
+    Overview,
+    Servers {
+        agent: Option<Uuid>,
+        interface: Option<String>,
+        probe: Option<Uuid>,
+        list: Option<ServerList>,
+        #[serde(default)]
+        charts: bool,
+    },
+    Docker {
+        agent: Option<Uuid>,
+    },
+    Containers {
+        agent: Option<Uuid>,
+        container: Option<String>,
+    },
+    ContainerLogs {
+        agent: Option<Uuid>,
+        container: String,
+    },
+    Uptime {
+        probe: Option<Uuid>,
+    },
+    Alerts {
+        agent: Option<Uuid>,
+        #[serde(default)]
+        list: alerts::Filters,
+    },
+    Account,
+    Settings,
+    Plans,
+}
+
+pub const SERVER_PAGE_SIZE: usize = 10;
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerList {
+    pub search: Option<String>,
+    pub status: Option<ServerStatus>,
+    pub after: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerStatus {
+    Online,
+    Offline,
+    Paused,
+    Pending,
+}
+
+pub fn reply(id: Uuid, result: Result<Value, (&str, &str)>) -> Value {
+    match result {
+        Ok(data) => json!({"type":"reply","id":id,"ok":true,"data":data}),
+        Err((code, message)) => {
+            json!({"type":"reply","id":id,"ok":false,"code":code,"message":message})
+        }
+    }
+}
+
+pub fn release_operation(operations: &mut Vec<Uuid>, event: &Value) {
+    if event["type"] != "operation.end" {
+        return;
+    }
+    if let Some(id) = event["operation"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        operations.retain(|operation| *operation != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn operation_end_releases_the_subscription() {
+        let id = Uuid::new_v4();
+        let mut operations = vec![id];
+        release_operation(
+            &mut operations,
+            &json!({"type":"operation.chunk","operation":id,"text":"line"}),
+        );
+        assert_eq!(operations, vec![id]);
+        release_operation(
+            &mut operations,
+            &json!({"type":"operation.end","operation":id,"state":"succeeded","message":null}),
+        );
+        assert!(operations.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    enum Local {
+        LocalSettings { enabled: bool },
+    }
+
+    #[test]
+    fn reads_command_tags_defaults_and_backend_extensions() {
+        let id = Uuid::nil();
+        let request = |command: &str| {
+            serde_json::from_str::<Request<Local>>(&format!(r#"{{"id":"{id}",{command}}}"#))
+        };
+        let process = request(&format!(
+            r#""op":"host_processes","agent":"{id}","sort":"cpu","page":1"#
+        ))
+        .unwrap();
+        assert!(matches!(
+            process.command,
+            Operation::Monitoring(Command::HostProcesses { refresh: false, .. })
+        ));
+        assert!(matches!(
+            request(r#""op":"local_settings","enabled":true"#)
+                .unwrap()
+                .command,
+            Operation::Local(Local::LocalSettings { enabled: true })
+        ));
+        assert!(
+            request(&format!(
+                r#""op":"save_docker_favorite","agent":"{id}","favorite":false,"unexpected":true"#
+            ))
+            .is_err()
+        );
+        assert!(request(r#""op":"subscribe","view":{"page":"docker","unexpected":true}"#).is_err());
+    }
+}

@@ -13,4 +13,21 @@ unsafe_code = "forbid"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+url = "2"
+prost = "0.14"
+prost-types = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+
+chrono-tz = "0.10"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+http = "1"
+log = "0.4"
+tokio-stream = "0.1"
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
