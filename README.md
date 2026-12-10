@@ -1,6 +1,6 @@
 # nodeye-monitoring
 
-This library decides when to send an alert and what the message should say.
+Shared Rust library for Nodeye that decides when to send monitoring alerts and what they should say.
 
 - [Nodeye Cloud](https://nodeye.app)
 - [Nodeye Server](https://github.com/denbby25/nodeye-server) for self-hosted monitoring
