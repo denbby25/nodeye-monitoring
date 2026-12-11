@@ -28,18 +28,19 @@ pub struct LiveSnapshots {
 }
 
 impl LiveSnapshots {
-    pub fn subscribe(&self, view: View) -> Arc<LiveView> {
+    pub fn subscribe(&self, view: View, mobile: bool) -> Arc<LiveView> {
         let mut views = self.views.lock().expect("live snapshot registry");
         views.retain(|entry| entry.strong_count() != 0);
         if let Some(shared) = views
             .iter()
             .filter_map(Weak::upgrade)
-            .find(|entry| entry.view == view)
+            .find(|entry| entry.view == view && entry.mobile == mobile)
         {
             return shared;
         }
         let shared = Arc::new(LiveView {
             view,
+            mobile,
             last: AsyncMutex::new(None),
         });
         views.push(Arc::downgrade(&shared));
@@ -49,6 +50,7 @@ impl LiveSnapshots {
 
 pub struct LiveView {
     pub view: View,
+    pub mobile: bool,
     last: AsyncMutex<Option<(Instant, Arc<str>)>>,
 }
 
@@ -193,11 +195,9 @@ mod tests {
     #[tokio::test]
     async fn shared_snapshot_is_released_with_the_last_subscription() {
         let registry = LiveSnapshots::default();
-        let first = registry.subscribe(View::Docker { agent: None });
-        let second = registry.subscribe(View::Docker { agent: None });
-        let other = registry.subscribe(View::Docker {
-            agent: Some(Uuid::nil()),
-        });
+        let first = registry.subscribe(View::Docker { agent: None }, false);
+        let second = registry.subscribe(View::Docker { agent: None }, false);
+        let other = registry.subscribe(View::Docker { agent: None }, true);
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &other));
         let frame: Arc<str> = "{}".into();
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&frame), 2);
         drop(second);
         assert_eq!(Arc::strong_count(&frame), 1);
-        let replacement = registry.subscribe(View::Docker { agent: None });
+        let replacement = registry.subscribe(View::Docker { agent: None }, false);
         assert!(replacement.last.lock().await.is_none());
         assert_eq!(registry.views.lock().unwrap().len(), 2);
     }

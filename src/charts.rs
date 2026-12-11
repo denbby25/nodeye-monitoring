@@ -2,6 +2,25 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::commands::View;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fields {
+    Full,
+    Host,
+    Docker,
+}
+
+impl Fields {
+    pub fn for_mobile_view(view: Option<&View>) -> Self {
+        match view {
+            Some(View::Servers { agent: Some(_), .. }) => Self::Host,
+            Some(View::Docker { .. }) => Self::Docker,
+            _ => Self::Full,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub enum Range {
     #[serde(rename = "live")]
@@ -49,6 +68,7 @@ impl Window {
         &self,
         samples: impl IntoIterator<Item = std::sync::Arc<Value>>,
         logical_cpus: Option<u32>,
+        fields: Fields,
     ) -> Vec<Value> {
         samples
             .into_iter()
@@ -58,7 +78,7 @@ impl Window {
                     .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
                     .is_some_and(|time| time.timestamp_millis() >= self.start)
             })
-            .map(|sample| frame(&sample, logical_cpus))
+            .map(|sample| frame(&sample, logical_cpus, fields))
             .collect()
     }
 }
@@ -71,25 +91,49 @@ pub struct History {
     pub latency: Vec<Value>,
 }
 
-pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
+pub fn frame(sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value {
+    if fields == Fields::Docker {
+        return json!({
+            "time": sample["observed_at"],
+            "containers": containers(sample, logical_cpus),
+            "docker_available": sample["docker_available"],
+        });
+    }
     let host = &sample["host"];
-    let root = host["filesystems"].as_array().and_then(|disks| {
-        disks.iter().find(|disk| disk["path"] == "/").or_else(|| {
-            // VM-backed agents can report a shared host filesystem in place of "/".
-            (disks.len() == 1).then(|| &disks[0])
-        })
-    });
     let links = host["network"].as_array().into_iter().flatten();
     let eligible = links.clone().filter(|link| bandwidth_interface(link));
-    let bandwidth = json!({
-        "receive_rate": sum_rates(eligible.clone(), "receive_rate"),
-        "transmit_rate": sum_rates(eligible, "transmit_rate"),
+    let mut result = json!({
+        "time": sample["observed_at"],
+        "cpu": host["cpu"], "memory": host["memory"], "swap": host["swap"],
+        "disk_io": host["root_disk"], "load": host["load"],
+        "temperatures": host["temperatures"], "gpus": host["gpus"],
+        "bandwidth": {
+            "receive_rate": sum_rates(eligible.clone(), "receive_rate"),
+            "transmit_rate": sum_rates(eligible, "transmit_rate"),
+        },
     });
-    let network: Vec<_> = links
-        .take(64)
-        .map(|link| json!([link["name"], link["receive_rate"], link["transmit_rate"]]))
-        .collect();
-    let containers: Vec<_> = sample["containers"]
+    if fields == Fields::Full {
+        let root = host["filesystems"].as_array().and_then(|disks| {
+            disks.iter().find(|disk| disk["path"] == "/").or_else(|| {
+                // VM-backed agents can report a shared host filesystem in place of "/".
+                (disks.len() == 1).then(|| &disks[0])
+            })
+        });
+        result["disk"] = json!(root);
+        result["network"] = Value::Array(
+            links
+                .take(64)
+                .map(|link| json!([link["name"], link["receive_rate"], link["transmit_rate"]]))
+                .collect(),
+        );
+        result["containers"] = Value::Array(containers(sample, logical_cpus));
+        result["docker_available"] = sample["docker_available"].clone();
+    }
+    result
+}
+
+fn containers(sample: &Value, logical_cpus: Option<u32>) -> Vec<Value> {
+    sample["containers"]
         .as_array()
         .into_iter()
         .flatten()
@@ -114,16 +158,7 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>) -> Value {
                 container["disk_io"]["write_rate"],
             ])
         })
-        .collect();
-    json!({
-        "time": sample["observed_at"],
-        "cpu": host["cpu"], "memory": host["memory"], "swap": host["swap"], "disk": root,
-        "disk_io": host["root_disk"], "load": host["load"],
-        "temperatures": host["temperatures"],
-        "gpus": host["gpus"],
-        "network": network, "bandwidth": bandwidth, "containers": containers,
-        "docker_available":sample["docker_available"]
-    })
+        .collect()
 }
 
 pub fn bandwidth_interface(link: &Value) -> bool {
@@ -147,6 +182,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mobile_chart_fields_keep_measurements_for_each_screen() {
+        let sample = json!({
+            "observed_at":"2026-01-01T00:00:00Z", "docker_available":true,
+            "host":{
+                "cpu":25.0,"root_disk":{"read_rate":12},
+                "temperatures":[{"id":"cpu","name":"CPU","celsius":45}],
+                "network":[{"name":"eth0","receive_rate":10}]
+            },
+            "containers":[{"id":"container","name":"worker","host_cpu_percent":8.0}]
+        });
+        let full = frame(&sample, None, Fields::Full);
+        let host = frame(&sample, None, Fields::Host);
+        let docker = frame(&sample, None, Fields::Docker);
+        for field in ["time", "cpu", "disk_io", "temperatures", "bandwidth"] {
+            assert_eq!(host[field], full[field]);
+        }
+        for field in ["containers", "network", "disk"] {
+            assert!(host.get(field).is_none());
+        }
+        assert_eq!(
+            docker,
+            json!({
+                "time":full["time"], "containers":full["containers"], "docker_available":true
+            })
+        );
+    }
+
+    #[test]
     fn chart_frames_use_the_host_cpu_scale_for_new_and_legacy_samples() {
         let persisted = json!({"containers":[
             {"id":"new", "cpu":100.0, "host_cpu_percent":25.0},
@@ -154,12 +217,12 @@ mod tests {
             {"id":"idle", "cpu":0.0, "host_cpu_percent":0.0},
             {"id":"invalid", "cpu":500.0, "host_cpu_percent":125.0}
         ]});
-        let with_capacity = frame(&persisted, Some(4));
+        let with_capacity = frame(&persisted, Some(4), Fields::Full);
         assert_eq!(with_capacity["containers"][0][2], json!(25.0));
         assert_eq!(with_capacity["containers"][1][2], json!(25.0));
         assert_eq!(with_capacity["containers"][2][2], json!(0.0));
         assert!(with_capacity["containers"][3][2].is_null());
-        assert!(frame(&persisted, None)["containers"][1][2].is_null());
+        assert!(frame(&persisted, None, Fields::Full)["containers"][1][2].is_null());
     }
 
     #[test]
@@ -172,7 +235,7 @@ mod tests {
             {"name": "eth2", "received": 0, "transmitted": 100, "transmit_rate": 7},
         ]}});
         assert_eq!(
-            frame(&sample, None)["bandwidth"],
+            frame(&sample, None, Fields::Full)["bandwidth"],
             json!({"receive_rate": 60.0, "transmit_rate": 11.0})
         );
     }
@@ -215,7 +278,7 @@ mod tests {
             ..Default::default()
         };
         let sample = metric_data(batch, DateTime::UNIX_EPOCH);
-        let chart = frame(&sample, None);
+        let chart = frame(&sample, None, Fields::Full);
         assert_eq!(
             chart["temperatures"],
             json!([{"id":"cpu","name":"CPU","celsius":-2.5}])
@@ -242,7 +305,11 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            frame(&metric_data(batch, DateTime::UNIX_EPOCH), None)
+            frame(
+                &metric_data(batch, DateTime::UNIX_EPOCH),
+                None,
+                Fields::Full,
+            )
         };
         assert_eq!(sample(vec![])["gpus"], json!([]));
         let chart = sample(vec![wire::GpuMetrics {

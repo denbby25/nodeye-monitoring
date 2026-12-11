@@ -7,7 +7,85 @@ use chrono_tz::Tz;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::gateway::LiveInventory;
+use crate::{docker::Inventory, gateway::LiveInventory};
+
+pub fn mobile_projection(query: Option<&str>) -> bool {
+    query.is_some_and(|query| query.split('&').any(|item| item == "projection=mobile"))
+}
+
+pub fn mobile_server_metrics(host: &Value) -> Value {
+    select_fields(
+        host,
+        &[
+            "memory",
+            "swap",
+            "uptime_seconds",
+            "addresses",
+            "filesystems",
+            "gpus",
+        ],
+    )
+}
+
+pub fn mobile_docker_server(server: &Value) -> Value {
+    json!({"id":server["id"],"online":server["online"],"host":{"engine":server["host"]["engine"]}})
+}
+
+pub fn mobile_docker_summary(summary: &Value) -> Value {
+    if summary.is_null() {
+        return Value::Null;
+    }
+    let mut result = select_fields(summary, &["running", "unhealthy", "total", "updates"]);
+    for kind in ["images", "volumes"] {
+        result[kind] = select_fields(&summary[kind], &["unused"]);
+    }
+    result
+}
+
+pub fn mobile_docker_inventory(mut data: Value, kind: &Inventory) -> Value {
+    if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            *item = match kind {
+                Inventory::Images => {
+                    select_fields(item, &["id", "name", "size", "update_available"])
+                }
+                Inventory::Volumes => select_fields(
+                    item,
+                    &["id", "name", "mountpoint", "driver", "containers", "size"],
+                ),
+                Inventory::Networks => {
+                    let mut network = select_fields(item, &["id", "name", "driver"]);
+                    if let Some(pools) = item["pools"].as_array() {
+                        network["pools"] = Value::Array(
+                            pools
+                                .iter()
+                                .map(|pool| select_fields(pool, &["subnet"]))
+                                .collect(),
+                        );
+                    }
+                    network
+                }
+            };
+        }
+    }
+    data
+}
+
+fn select_fields(value: &Value, fields: &[&str]) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&field| {
+                value
+                    .get(field)
+                    .map(|value| (field.to_owned(), value.clone()))
+            })
+            .collect(),
+    )
+}
 
 fn network_rates(network: &Value) -> Value {
     let Some(links) = network.as_array() else {
@@ -126,6 +204,14 @@ pub fn container_rows<'a>(
     sources: impl IntoIterator<Item = (ContainerServer<'a>, &'a LiveInventory)>,
     container: Option<&str>,
 ) -> Vec<Value> {
+    project_container_rows(sources, container, false)
+}
+
+pub fn project_container_rows<'a>(
+    sources: impl IntoIterator<Item = (ContainerServer<'a>, &'a LiveInventory)>,
+    container: Option<&str>,
+    mobile: bool,
+) -> Vec<Value> {
     let mut rows: Vec<_> = sources
         .into_iter()
         .flat_map(|(server, inventory)| {
@@ -155,9 +241,25 @@ pub fn container_rows<'a>(
     rows.sort_unstable_by(compare);
     rows.into_iter()
         .map(|(server, item)| {
-            let mut row = item.clone();
-            row["agent"] = json!(server.id);
-            row["server_name"] = json!(server.name);
+            let mut row = if mobile {
+                select_fields(
+                    item,
+                    &[
+                        "id",
+                        "name",
+                        "image",
+                        "state",
+                        "health",
+                        "started_at",
+                        "ports",
+                    ],
+                )
+            } else {
+                let mut row = item.clone();
+                row["agent"] = json!(server.id);
+                row["server_name"] = json!(server.name);
+                row
+            };
             row["image_update"] = json!(server.image_update(item));
             row["fresh"] = json!(server.fresh);
             row
@@ -179,5 +281,29 @@ impl ContainerServer<'_> {
             .as_str()
             .and_then(|id| self.updates.get(id))
             .is_some_and(|reference| item["image"].as_str() == Some(reference.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_network_inventory_keeps_the_displayed_subnet_and_missing_inventory() {
+        let fixture = json!({"limited":true,"items":[{
+            "id":"bridge","name":"bridge","driver":"bridge","scope":"local",
+            "pools":[{"subnet":"172.17.0.0/16","gateway":"172.17.0.1"}]
+        }]});
+        assert_eq!(
+            mobile_docker_inventory(fixture, &Inventory::Networks),
+            json!({"limited":true,"items":[{
+                "id":"bridge","name":"bridge","driver":"bridge",
+                "pools":[{"subnet":"172.17.0.0/16"}]
+            }]})
+        );
+        assert_eq!(
+            mobile_docker_inventory(Value::Null, &Inventory::Images),
+            Value::Null
+        );
     }
 }

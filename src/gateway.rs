@@ -573,11 +573,13 @@ impl Gateway {
     pub async fn history(
         &self,
         agent: Uuid,
-        start: i64,
-        end: i64,
-        step: u32,
+        window: &crate::charts::Window,
         logical_cpus: Option<u32>,
+        fields: crate::charts::Fields,
     ) -> Result<Vec<Value>, Problem> {
+        use crate::charts::{Fields, Window, frame};
+
+        let Window { start, end, step } = *window;
         let id = Uuid::new_v4();
         let (sender, mut receiver) = mpsc::channel(8);
         {
@@ -630,17 +632,19 @@ impl Gateway {
                 if chunk.done {
                     return Some(frames);
                 }
-                let sample = chunk.sample?;
+                let mut sample = chunk.sample?;
                 let observed = when(sample.observed_at)?;
                 if frames.len() >= MAX_HISTORY_SAMPLES
                     || !(start..end).contains(&observed.timestamp_millis())
                 {
                     return None;
                 }
-                frames.push(crate::charts::frame(
-                    &metric_data(sample, observed),
-                    logical_cpus,
-                ));
+                match fields {
+                    Fields::Host => sample.containers.clear(),
+                    Fields::Docker => sample.host = None,
+                    Fields::Full => {}
+                }
+                frames.push(frame(&metric_data(sample, observed), logical_cpus, fields));
             }
             None
         })
