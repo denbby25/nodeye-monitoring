@@ -4,7 +4,177 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::commands::View;
+use crate::{commands::View, protocol as wire};
+
+pub use wire::MetricHistorySeries as Series;
+
+pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    pub agent: Uuid,
+    pub range: Range,
+    pub probe: Option<Uuid>,
+    #[serde(default)]
+    pub progress: bool,
+    pub chart: Option<Selection>,
+    pub end: Option<i64>,
+}
+
+impl Query {
+    pub fn window(&self, now: DateTime<Utc>, fields: Fields) -> Option<Window> {
+        if let Some(chart) = &self.chart {
+            if self.progress
+                || self.probe.is_some()
+                || matches!(self.range, Range::Live)
+                || fields != chart.series.fields()
+                || !chart.valid()
+            {
+                return None;
+            }
+        } else if self.end.is_some() {
+            return None;
+        }
+        let end = match self.end {
+            Some(value) => {
+                let end = DateTime::from_timestamp_millis(value)?;
+                if end > now || end < now - chrono::TimeDelta::minutes(5) {
+                    return None;
+                }
+                end
+            }
+            None => now,
+        };
+        Some(self.range.window(end))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub series: Series,
+    pub gpu_id: Option<String>,
+}
+
+impl Selection {
+    fn valid(&self) -> bool {
+        match self.series {
+            Series::Unspecified => false,
+            Series::GpuUtilization
+            | Series::GpuMemory
+            | Series::GpuTemperature
+            | Series::GpuPower => self
+                .gpu_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty() && id.len() <= 128),
+            _ => self.gpu_id.is_none(),
+        }
+    }
+}
+
+impl Series {
+    fn fields(self) -> Fields {
+        match self {
+            Self::DockerCpu | Self::DockerMemory | Self::DockerNetwork | Self::DockerDiskIo => {
+                Fields::Docker
+            }
+            _ => Fields::Host,
+        }
+    }
+
+    /// Keep only the measurements needed for the requested chart.
+    pub fn retain(self, sample: &mut wire::MetricBatch, gpu_id: Option<&str>) {
+        use std::mem::take;
+
+        if self == Self::Unspecified {
+            return;
+        }
+        if self.fields() == Fields::Docker {
+            sample.host = None;
+            for container in &mut sample.containers {
+                let original = take(container);
+                container.docker_id = original.docker_id;
+                container.name = original.name;
+                match self {
+                    Self::DockerCpu => {
+                        container.cpu_percent = original.cpu_percent;
+                        container.host_cpu_percent = original.host_cpu_percent;
+                    }
+                    Self::DockerMemory => container.memory = original.memory,
+                    Self::DockerNetwork => container.network = original.network,
+                    Self::DockerDiskIo => container.disk_io = original.disk_io,
+                    _ => unreachable!("Docker series"),
+                }
+            }
+            return;
+        }
+
+        sample.containers.clear();
+        if let Some(host) = sample.host.as_mut() {
+            let original = take(host);
+            match self {
+                Self::Cpu => host.cpu_percent = original.cpu_percent,
+                Self::Memory => {
+                    host.memory = original.memory;
+                    host.swap = original.swap;
+                }
+                Self::Load => host.load = original.load,
+                Self::Bandwidth => host.network = original.network,
+                Self::DiskIo => host.root_disk = original.root_disk,
+                Self::Temperature => host.temperatures = original.temperatures,
+                _ => {
+                    host.gpus = original
+                        .gpus
+                        .into_iter()
+                        .filter(|gpu| Some(gpu.id.as_str()) == gpu_id)
+                        .map(|original| {
+                            let mut gpu = wire::GpuMetrics {
+                                id: original.id,
+                                name: original.name,
+                                supported: original.supported,
+                                ..Default::default()
+                            };
+                            match self {
+                                Self::GpuUtilization => {
+                                    gpu.utilization_percent = original.utilization_percent
+                                }
+                                Self::GpuMemory => gpu.memory = original.memory,
+                                Self::GpuTemperature => {
+                                    gpu.temperature_celsius = original.temperature_celsius
+                                }
+                                Self::GpuPower => gpu.power_watts = original.power_watts,
+                                _ => unreachable!("GPU series"),
+                            }
+                            gpu
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn frame(self, sample: &Value, logical_cpus: Option<u32>) -> Value {
+        let fields = self.fields();
+        let mut value = frame(sample, logical_cpus, fields);
+        if fields == Fields::Host {
+            let keys: &[&str] = match self {
+                Self::Cpu => &["cpu"],
+                Self::Memory => &["memory", "swap"],
+                Self::Load => &["load"],
+                Self::Bandwidth => &["bandwidth"],
+                Self::DiskIo => &["disk_io"],
+                Self::Temperature => &["temperatures"],
+                _ => &["gpus"],
+            };
+            value
+                .as_object_mut()
+                .expect("chart frame")
+                .retain(|key, _| key == "time" || keys.contains(&key.as_str()));
+        }
+        value
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fields {
@@ -207,6 +377,55 @@ pub fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_history_keeps_only_the_requested_chart_measurements() {
+        let sample = wire::MetricBatch {
+            host: Some(wire::HostMetrics {
+                cpu_percent: Some(23.0),
+                memory: Some(wire::MemoryMetrics {
+                    used_bytes: 64,
+                    capacity_bytes: 128,
+                }),
+                temperatures: vec![wire::TemperatureSensor {
+                    id: "cpu".into(),
+                    name: "CPU".into(),
+                    celsius: 55.0,
+                }],
+                ..Default::default()
+            }),
+            containers: vec![wire::ContainerMetrics {
+                docker_id: "worker".into(),
+                host_cpu_percent: Some(5.0),
+                memory: Some(wire::MemoryMetrics {
+                    used_bytes: 16,
+                    capacity_bytes: 128,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut cpu = sample.clone();
+        Series::Cpu.retain(&mut cpu, None);
+        assert!(cpu.containers.is_empty());
+        let data = crate::telemetry::metric_data(cpu, DateTime::UNIX_EPOCH);
+        assert_eq!(
+            Series::Cpu.frame(&data, None),
+            json!({
+                "time": data["observed_at"], "cpu": 23.0
+            })
+        );
+
+        let mut docker = sample;
+        Series::DockerMemory.retain(&mut docker, None);
+        assert!(docker.host.is_none());
+        let data = crate::telemetry::metric_data(docker, DateTime::UNIX_EPOCH);
+        let chart = Series::DockerMemory.frame(&data, None);
+        assert_eq!(
+            chart["containers"][0],
+            json!(["worker", null, null, 16, null, null, null, null])
+        );
+    }
 
     #[test]
     fn mobile_chart_fields_keep_measurements_for_each_screen() {

@@ -5,6 +5,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={}", proto.display());
     let mut prost = prost_build::Config::new();
     prost.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
+    prost.enum_attribute(
+        ".nodeye.agent.v1.MetricHistorySeries",
+        "#[derive(serde::Deserialize)] #[serde(rename_all = \"snake_case\")]",
+    );
     tonic_prost_build::configure().compile_with_config(
         prost,
         &[proto.join("nodeye/agent/v1/agent.proto")],

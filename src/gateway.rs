@@ -102,6 +102,7 @@ struct Link {
     recreate: bool,
     remove_containers: bool,
     history: bool,
+    history_series: bool,
     history_request: Option<PendingHistory>,
     prune: bool,
     image_checks: bool,
@@ -185,6 +186,9 @@ impl Gateway {
                 history: hello
                     .capabilities
                     .contains(&(wire::Capability::MetricHistory as i32)),
+                history_series: hello
+                    .capabilities
+                    .contains(&(wire::Capability::MetricHistorySeries as i32)),
                 history_request: None,
                 prune: hello
                     .capabilities
@@ -579,6 +583,7 @@ impl Gateway {
         logical_cpus: Option<u32>,
         fields: crate::charts::Fields,
         progress: Option<crate::charts::HistoryProgress>,
+        chart: Option<crate::charts::Selection>,
     ) -> Result<Vec<Value>, Problem> {
         use crate::charts::{Fields, Window, frame};
 
@@ -596,6 +601,13 @@ impl Gateway {
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
                     "Update the agent to load its stored metrics.",
+                ));
+            }
+            if chart.is_some() && !link.history_series {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "history_series_unavailable",
+                    "Update the agent to load charts individually.",
                 ));
             }
             if link.history_request.is_some() {
@@ -618,6 +630,8 @@ impl Gateway {
                             Fields::Docker => wire::MetricHistoryFields::Docker,
                         }
                         .into(),
+                        series: chart.as_ref().map_or(0, |chart| chart.series.into()),
+                        gpu_id: chart.as_ref().and_then(|chart| chart.gpu_id.clone()),
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
@@ -663,7 +677,15 @@ impl Gateway {
                     Fields::Docker => sample.host = None,
                     Fields::Full => {}
                 }
-                frames.push(frame(&metric_data(sample, observed), logical_cpus, fields));
+                let value = if let Some(chart) = &chart {
+                    chart.series.retain(&mut sample, chart.gpu_id.as_deref());
+                    chart
+                        .series
+                        .frame(&metric_data(sample, observed), logical_cpus)
+                } else {
+                    frame(&metric_data(sample, observed), logical_cpus, fields)
+                };
+                frames.push(value);
                 received += 1;
                 if let Some(progress) = &progress
                     && (received == 1 || frames.len() == HISTORY_PROGRESS_BATCH)
@@ -982,6 +1004,7 @@ mod history_tests {
                 None,
                 fields,
                 Some(HistoryProgress::new(request, sender)),
+                None,
             );
             let peer = async {
                 let Some(ServerPayload::ReadMetricHistory(query)) =

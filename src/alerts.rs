@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 const SERVER_CONFIRMATION: TimeDelta = TimeDelta::seconds(60);
 const MAX_SAMPLE_GAP: TimeDelta = TimeDelta::seconds(4);
+pub const DEFAULT_SERVER_TIMEOUT_SECONDS: u32 = 30;
 const FAILURE_CHECKS: u8 = 3;
 const RECOVERY_CHECKS: u8 = 2;
 
@@ -21,6 +22,8 @@ pub struct Settings {
     pub uptime: Option<bool>,
     #[serde(default = "default_true")]
     server_offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_timeout_seconds: Option<u32>,
     cpu: Threshold,
     memory: Threshold,
     storage: Threshold,
@@ -49,9 +52,10 @@ impl Settings {
     }
 
     pub fn thresholds_valid(&self) -> bool {
-        [&self.cpu, &self.memory, &self.storage, &self.swap]
-            .iter()
-            .all(|rule| (1..=100).contains(&rule.threshold))
+        self.server_timeout_seconds != Some(0)
+            && [&self.cpu, &self.memory, &self.storage, &self.swap]
+                .iter()
+                .all(|rule| (1..=100).contains(&rule.threshold))
     }
 }
 
@@ -211,6 +215,18 @@ pub struct ServerAlert {
 }
 
 impl ConditionAlert {
+    fn connection(self, name: &str) -> ServerAlert {
+        let (state, status) = match self {
+            Self::Problem => (State::Down, "offline"),
+            Self::Recovery => (State::Up, "back online"),
+        };
+        ServerAlert {
+            kind: Category::ServerConnection,
+            state,
+            message: format!("{name} is {status}"),
+        }
+    }
+
     fn resource_state(&self) -> State {
         match self {
             Self::Problem => State::Warning,
@@ -325,11 +341,19 @@ impl Condition {
 #[serde(default)]
 pub struct ServerState {
     offline: Condition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_check: Option<ConnectionCheck>,
     cpu: Condition,
     memory: Condition,
     swap: Condition,
     storage: BTreeMap<String, Condition>,
     containers: BTreeMap<String, ContainerState>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+struct ConnectionCheck {
+    last_seen_at: DateTime<Utc>,
+    timeout_seconds: u32,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -390,28 +414,71 @@ impl ServerState {
                 self.offline.pending_since = None;
             }
             let at = if offline { now } else { server.last_seen_at };
-            match self
-                .offline
-                .observe_duration(day, at, offline, settings.server_offline)
+            if let Some(alert) =
+                self.offline
+                    .observe_duration(day, at, offline, settings.server_offline)
             {
-                Some(ConditionAlert::Problem) => {
-                    messages.push(ServerAlert {
-                        kind: Category::ServerConnection,
-                        state: State::Down,
-                        message: format!("{} is offline", server.name),
-                    });
-                }
-                Some(ConditionAlert::Recovery) => {
-                    messages.push(ServerAlert {
-                        kind: Category::ServerConnection,
-                        state: State::Up,
-                        message: format!("{} is back online", server.name),
-                    });
-                }
-                None => {}
+                messages.push(alert.connection(server.name));
             }
         }
-        if offline {
+        self.evaluate_telemetry(seen, settings, day, now, server, &mut messages);
+        messages
+    }
+
+    /// Confirm connection changes on an independent cadence while evaluating live telemetry.
+    pub fn evaluate_hosted(
+        &mut self,
+        seen: &mut ServerObservations,
+        settings: &Settings,
+        date: NaiveDate,
+        now: DateTime<Utc>,
+        server: ServerReading<'_>,
+        check_connection: bool,
+    ) -> Vec<ServerAlert> {
+        let day = AlertDay {
+            date,
+            enabled: settings.enabled,
+        };
+        let mut messages = Vec::new();
+        if check_connection {
+            let timeout_seconds = settings
+                .server_timeout_seconds
+                .unwrap_or(DEFAULT_SERVER_TIMEOUT_SECONDS);
+            let previous = self.connection_check.replace(ConnectionCheck {
+                last_seen_at: server.last_seen_at,
+                timeout_seconds,
+            });
+            if previous
+                .as_ref()
+                .is_none_or(|check| check.timeout_seconds != timeout_seconds)
+            {
+                self.offline.streak = 0;
+                self.offline.pending_since = None;
+            }
+            let stale = now - server.last_seen_at >= TimeDelta::seconds(i64::from(timeout_seconds));
+            // A single heartbeat cannot confirm recovery twice when the timeout exceeds the interval.
+            let failed = stale
+                || (self.offline.active
+                    && previous.is_some_and(|check| server.last_seen_at <= check.last_seen_at));
+            let enabled = settings.server_offline && !(self.offline.active && failed);
+            if let Some(alert) = self.offline.observe(day, Some(failed), enabled) {
+                messages.push(alert.connection(server.name));
+            }
+        }
+        self.evaluate_telemetry(seen, settings, day, now, server, &mut messages);
+        messages
+    }
+
+    fn evaluate_telemetry(
+        &mut self,
+        seen: &mut ServerObservations,
+        settings: &Settings,
+        day: AlertDay,
+        now: DateTime<Utc>,
+        server: ServerReading<'_>,
+        messages: &mut Vec<ServerAlert>,
+    ) {
+        if is_offline(now, server.last_seen_at) {
             self.reset_resource_confirmation();
             self.reset_container_streaks();
         } else if let Some(sample) = server.sample {
@@ -422,21 +489,14 @@ impl ServerState {
                 if previous.is_none_or(|last| at - last >= MAX_SAMPLE_GAP) {
                     self.reset_resource_confirmation();
                 }
-                self.host(
-                    day,
-                    at,
-                    settings,
-                    server.name,
-                    &sample["host"],
-                    &mut messages,
-                );
+                self.host(day, at, settings, server.name, &sample["host"], messages);
                 if sample["docker_available"] == true
                     && let Some(inventory) = server.inventory
                     && observed_at(inventory).is_some_and(|observed| observed <= at)
                     && let Some(containers) = inventory["containers"].as_array()
                 {
                     // The agent sends inventory on change. Each successful Docker poll confirms it.
-                    self.docker(day, settings, server.name, containers, &mut messages);
+                    self.docker(day, settings, server.name, containers, messages);
                 } else {
                     self.reset_container_streaks();
                 }
@@ -445,7 +505,6 @@ impl ServerState {
             self.reset_resource_confirmation();
             self.reset_container_streaks();
         }
-        messages
     }
 
     fn host(

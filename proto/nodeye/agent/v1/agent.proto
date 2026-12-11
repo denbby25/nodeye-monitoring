@@ -85,6 +85,7 @@ enum Capability {
   CAPABILITY_HOST_PROCESSES = 15;
   CAPABILITY_HOST_PROCESS_NAME_SORT = 16;
   CAPABILITY_ACTIVITY_HISTORY = 17;
+  CAPABILITY_METRIC_HISTORY_SERIES = 18;
 }
 
 message ReadActivityHistory {
@@ -202,6 +203,24 @@ enum MetricHistoryFields {
   METRIC_HISTORY_FIELDS_DOCKER = 2;
 }
 
+enum MetricHistorySeries {
+  METRIC_HISTORY_SERIES_UNSPECIFIED = 0;
+  METRIC_HISTORY_SERIES_CPU = 1;
+  METRIC_HISTORY_SERIES_MEMORY = 2;
+  METRIC_HISTORY_SERIES_LOAD = 3;
+  METRIC_HISTORY_SERIES_BANDWIDTH = 4;
+  METRIC_HISTORY_SERIES_DISK_IO = 5;
+  METRIC_HISTORY_SERIES_TEMPERATURE = 6;
+  METRIC_HISTORY_SERIES_GPU_UTILIZATION = 7;
+  METRIC_HISTORY_SERIES_GPU_MEMORY = 8;
+  METRIC_HISTORY_SERIES_GPU_TEMPERATURE = 9;
+  METRIC_HISTORY_SERIES_GPU_POWER = 10;
+  METRIC_HISTORY_SERIES_DOCKER_CPU = 11;
+  METRIC_HISTORY_SERIES_DOCKER_MEMORY = 12;
+  METRIC_HISTORY_SERIES_DOCKER_NETWORK = 13;
+  METRIC_HISTORY_SERIES_DOCKER_DISK_IO = 14;
+}
+
 message ReadMetricHistory {
   string request_id = 1;
   int64 start_millis = 2;
@@ -209,6 +228,8 @@ message ReadMetricHistory {
   uint32 step_seconds = 4;
   // Older agents ignore this field and return full samples.
   MetricHistoryFields fields = 5;
+  MetricHistorySeries series = 6;
+  optional string gpu_id = 7;
 }
 
 message MetricHistoryChunk {

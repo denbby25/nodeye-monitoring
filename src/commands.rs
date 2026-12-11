@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     activity, alerts,
-    charts::Range,
+    charts::Query as ChartQuery,
     docker::{self, Action},
     uptime_settings,
 };
@@ -51,13 +51,7 @@ pub enum Command {
         agent: Uuid,
         favorite: bool,
     },
-    ChartHistory {
-        agent: Uuid,
-        range: Range,
-        probe: Option<Uuid>,
-        #[serde(default)]
-        progress: bool,
-    },
+    ChartHistory(ChartQuery),
     ActivityHistory {
         agent: Uuid,
         query: activity::Query,
@@ -164,7 +158,7 @@ impl Command {
             Self::WidgetSnapshot => "widget_snapshot",
             Self::AlertNotifications { .. } => "alert_notifications",
             Self::SaveDockerFavorite { .. } => "save_docker_favorite",
-            Self::ChartHistory { .. } => "chart_history",
+            Self::ChartHistory(_) => "chart_history",
             Self::ActivityHistory { .. } => "activity_history",
             Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
@@ -351,5 +345,34 @@ mod wire_tests {
             .is_err()
         );
         assert!(request(r#""op":"subscribe","view":{"page":"docker","unexpected":true}"#).is_err());
+    }
+
+    #[test]
+    fn chart_history_accepts_a_single_series_and_keeps_legacy_requests() {
+        let id = Uuid::nil();
+        let legacy = json!({"id":id,"op":"chart_history","agent":id,"range":"1h"});
+        let request: Request<Local> = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            request.command,
+            Operation::Monitoring(Command::ChartHistory(ChartQuery {
+                chart: None,
+                progress: false,
+                end: None,
+                ..
+            }))
+        ));
+
+        let mut scoped = legacy;
+        scoped["chart"] = json!({"series":"docker_disk_io"});
+        scoped["end"] = json!(60_000);
+        let request: Request<Local> = serde_json::from_value(scoped).unwrap();
+        let Operation::Monitoring(Command::ChartHistory(query)) = request.command else {
+            panic!("expected a chart history request");
+        };
+        use crate::charts::{Fields, Series};
+        assert_eq!(query.chart.as_ref().unwrap().series, Series::DockerDiskIo);
+        let now = chrono::DateTime::from_timestamp_millis(65_000).unwrap();
+        assert!(query.window(now, Fields::Host).is_none());
+        assert_eq!(query.window(now, Fields::Docker).unwrap().end, 60_000);
     }
 }
