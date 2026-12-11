@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-pub const PROCESS_LIMIT: usize = 10;
+pub const PROCESS_LIMIT: usize = 20;
 pub const DOCKER_EVENT_LIMIT: usize = 200;
 pub const MAX_PROCESS_WINDOW_MILLIS: i64 = 30 * 86_400_000;
 

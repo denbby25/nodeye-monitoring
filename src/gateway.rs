@@ -609,6 +609,12 @@ impl Gateway {
                         start_millis: start,
                         end_millis: end,
                         step_seconds: step,
+                        fields: match fields {
+                            Fields::Full => wire::MetricHistoryFields::Full,
+                            Fields::Host => wire::MetricHistoryFields::Host,
+                            Fields::Docker => wire::MetricHistoryFields::Docker,
+                        }
+                        .into(),
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;

@@ -196,11 +196,19 @@ message UptimeAck {
   uint64 through_sequence = 1;
 }
 
+enum MetricHistoryFields {
+  METRIC_HISTORY_FIELDS_FULL = 0;
+  METRIC_HISTORY_FIELDS_HOST = 1;
+  METRIC_HISTORY_FIELDS_DOCKER = 2;
+}
+
 message ReadMetricHistory {
   string request_id = 1;
   int64 start_millis = 2;
   int64 end_millis = 3;
   uint32 step_seconds = 4;
+  // Older agents ignore this field and return full samples.
+  MetricHistoryFields fields = 5;
 }
 
 message MetricHistoryChunk {
