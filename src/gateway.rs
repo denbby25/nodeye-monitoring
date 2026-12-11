@@ -77,9 +77,9 @@ pub struct Gateway {
 }
 
 struct PendingHistory {
-    id: Uuid,
     sender: mpsc::Sender<wire::MetricHistoryChunk>,
     remaining_chunks: usize,
+    parallel: bool,
 }
 
 struct HistoryRead<'a> {
@@ -103,7 +103,8 @@ struct Link {
     remove_containers: bool,
     history: bool,
     history_series: bool,
-    history_request: Option<PendingHistory>,
+    parallel_history: bool,
+    history_requests: HashMap<Uuid, PendingHistory>,
     prune: bool,
     image_checks: bool,
     uptime: bool,
@@ -189,7 +190,10 @@ impl Gateway {
                 history_series: hello
                     .capabilities
                     .contains(&(wire::Capability::MetricHistorySeries as i32)),
-                history_request: None,
+                parallel_history: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ParallelMetricHistory as i32)),
+                history_requests: HashMap::new(),
                 prune: hello
                     .capabilities
                     .contains(&(wire::Capability::DockerPrune as i32)),
@@ -576,6 +580,20 @@ impl Gateway {
         }
     }
 
+    pub fn history_concurrency(&self, agent: Uuid) -> usize {
+        let agents = self.agents.lock().expect("agent registry");
+        if agents.get(&agent).is_some_and(|link| {
+            link.history
+                && link.history_series
+                && link.parallel_history
+                && !*link.cancelled.borrow()
+        }) {
+            crate::charts::MAX_PARALLEL_HISTORY_READS
+        } else {
+            1
+        }
+    }
+
     pub async fn history(
         &self,
         agent: Uuid,
@@ -585,7 +603,7 @@ impl Gateway {
         progress: Option<crate::charts::HistoryProgress>,
         chart: Option<crate::charts::Selection>,
     ) -> Result<Vec<Value>, Problem> {
-        use crate::charts::{Fields, Window, frame};
+        use crate::charts::{Fields, MAX_PARALLEL_HISTORY_READS, Window, frame};
 
         let Window { start, end, step } = *window;
         let id = Uuid::new_v4();
@@ -610,7 +628,15 @@ impl Gateway {
                     "Update the agent to load charts individually.",
                 ));
             }
-            if link.history_request.is_some() {
+            let parallel = link.parallel_history && fields == Fields::Host && chart.is_some();
+            if !link.history_requests.is_empty()
+                && (!parallel
+                    || link.history_requests.len() >= MAX_PARALLEL_HISTORY_READS
+                    || link
+                        .history_requests
+                        .values()
+                        .any(|request| !request.parallel))
+            {
                 return Err(Problem(
                     StatusCode::TOO_MANY_REQUESTS,
                     "history_busy",
@@ -635,11 +661,14 @@ impl Gateway {
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
-            link.history_request = Some(PendingHistory {
+            link.history_requests.insert(
                 id,
-                sender,
-                remaining_chunks: MAX_HISTORY_SAMPLES + 1,
-            });
+                PendingHistory {
+                    sender,
+                    remaining_chunks: MAX_HISTORY_SAMPLES + 1,
+                    parallel,
+                },
+            );
         }
         let _read = HistoryRead {
             gateway: self,
@@ -709,13 +738,8 @@ impl Gateway {
 
     pub fn finish_history(&self, agent: Uuid, id: Uuid) {
         let mut agents = self.agents.lock().expect("agent registry");
-        if let Some(link) = agents.get_mut(&agent)
-            && link
-                .history_request
-                .as_ref()
-                .is_some_and(|pending| pending.id == id)
-        {
-            link.history_request = None;
+        if let Some(link) = agents.get_mut(&agent) {
+            link.history_requests.remove(&id);
         }
     }
 
@@ -726,8 +750,8 @@ impl Gateway {
     ) -> Option<(Uuid, mpsc::Sender<wire::MetricHistoryChunk>)> {
         let id = Uuid::parse_str(&chunk.request_id).ok()?;
         let mut agents = self.agents.lock().expect("agent registry");
-        let pending = agents.get_mut(&agent)?.history_request.as_mut()?;
-        if pending.id != id || pending.remaining_chunks == 0 || pending.sender.is_closed() {
+        let pending = agents.get_mut(&agent)?.history_requests.get_mut(&id)?;
+        if pending.remaining_chunks == 0 || pending.sender.is_closed() {
             return None;
         }
         pending.remaining_chunks = if chunk.done || chunk.failed {
@@ -970,7 +994,111 @@ impl Gateway {
 #[cfg(test)]
 mod history_tests {
     use super::*;
-    use crate::charts::{Fields, HistoryProgress, Window};
+    use crate::charts::{Fields, HistoryProgress, Selection, Series, Window};
+
+    #[tokio::test]
+    async fn parallel_history_replies_can_finish_out_of_order() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut requests) = mpsc::channel(2);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![
+                        wire::Capability::MetricHistory.into(),
+                        wire::Capability::MetricHistorySeries.into(),
+                        wire::Capability::ParallelMetricHistory.into(),
+                    ],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+        assert!(gateway.history_concurrency(agent) > 1);
+
+        let window = Window {
+            start: 30_000,
+            end: 3_630_000,
+            step: 30,
+        };
+        let read = |series| {
+            gateway.history(
+                agent,
+                &window,
+                None,
+                Fields::Host,
+                None,
+                Some(Selection {
+                    series,
+                    gpu_id: None,
+                }),
+            )
+        };
+        let (memory_finished, wait_for_memory) = oneshot::channel();
+        let memory = async {
+            let frames = read(Series::Memory).await.unwrap();
+            assert_eq!(frames[0]["memory"]["used"], 64);
+            assert!(frames[0].get("cpu").is_none());
+            memory_finished.send(()).unwrap();
+        };
+        let peer = async {
+            let mut pending = HashMap::new();
+            for _ in 0..2 {
+                let Some(ServerPayload::ReadMetricHistory(query)) =
+                    requests.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!("expected a metric history request");
+                };
+                pending.insert(query.series(), query.request_id);
+            }
+            let memory_id = pending.remove(&Series::Memory).unwrap();
+            let sample = wire::MetricHistoryChunk {
+                request_id: memory_id.clone(),
+                sample: Some(wire::MetricBatch {
+                    observed_at: Some((std::time::UNIX_EPOCH + Duration::from_secs(30)).into()),
+                    host: Some(wire::HostMetrics {
+                        cpu_percent: Some(25.0),
+                        memory: Some(wire::MemoryMetrics {
+                            used_bytes: 64,
+                            capacity_bytes: 128,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (_, reply) = gateway.history_sender(agent, &sample).unwrap();
+            reply.send(sample).await.unwrap();
+            let done = wire::MetricHistoryChunk {
+                request_id: memory_id,
+                done: true,
+                ..Default::default()
+            };
+            let (_, reply) = gateway.history_sender(agent, &done).unwrap();
+            reply.send(done).await.unwrap();
+
+            wait_for_memory.await.unwrap();
+            let failed = wire::MetricHistoryChunk {
+                request_id: pending.remove(&Series::Cpu).unwrap(),
+                done: true,
+                failed: true,
+                ..Default::default()
+            };
+            let (_, reply) = gateway.history_sender(agent, &failed).unwrap();
+            reply.send(failed).await.unwrap();
+        };
+        let (cpu, (), ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(read(Series::Cpu), memory, peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(cpu.unwrap_err().1, "history_unavailable");
+    }
 
     #[tokio::test]
     async fn delivers_host_and_docker_history_before_the_agent_finishes() {
