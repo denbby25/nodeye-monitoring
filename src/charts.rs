@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::commands::View;
 
@@ -89,6 +91,31 @@ pub struct History {
     pub window: Window,
     pub frames: Vec<Value>,
     pub latency: Vec<Value>,
+}
+
+pub const HISTORY_PROGRESS_CAPABILITY: &str = "chart_history_progress";
+
+/// Sends bounded, request-correlated history updates before the ordinary reply.
+pub struct HistoryProgress {
+    request: Uuid,
+    sender: mpsc::Sender<Value>,
+}
+
+impl HistoryProgress {
+    pub fn new(request: Uuid, sender: mpsc::Sender<Value>) -> Self {
+        Self { request, sender }
+    }
+
+    pub(crate) async fn send(&self, window: &Window, frames: Vec<Value>) -> Option<()> {
+        self.sender
+            .send(json!({
+                "type": "chart_history.chunk",
+                "id": self.request,
+                "data": {"start": window.start, "end": window.end, "step": window.step, "frames": frames},
+            }))
+            .await
+            .ok()
+    }
 }
 
 pub fn frame(sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value {

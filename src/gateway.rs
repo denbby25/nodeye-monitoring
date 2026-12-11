@@ -62,6 +62,8 @@ pub const IN_PROGRESS: Problem = Problem(
 );
 
 const MAX_HISTORY_SAMPLES: usize = 120;
+const HISTORY_PROGRESS_BATCH: usize = 8;
+const HISTORY_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const HISTORY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -576,6 +578,7 @@ impl Gateway {
         window: &crate::charts::Window,
         logical_cpus: Option<u32>,
         fields: crate::charts::Fields,
+        progress: Option<crate::charts::HistoryProgress>,
     ) -> Result<Vec<Value>, Problem> {
         use crate::charts::{Fields, Window, frame};
 
@@ -631,7 +634,17 @@ impl Gateway {
         };
         let response = tokio::time::timeout(HISTORY_RESPONSE_TIMEOUT, async {
             let mut frames = Vec::new();
-            while let Some(chunk) = receiver.recv().await {
+            let mut received = 0;
+            let mut flush = tokio::time::interval(HISTORY_PROGRESS_INTERVAL);
+            flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let chunk = tokio::select! {
+                    chunk = receiver.recv() => chunk?,
+                    _ = flush.tick(), if progress.is_some() && !frames.is_empty() => {
+                        progress.as_ref()?.send(window, std::mem::take(&mut frames)).await?;
+                        continue;
+                    }
+                };
                 if chunk.failed {
                     break;
                 }
@@ -640,7 +653,7 @@ impl Gateway {
                 }
                 let mut sample = chunk.sample?;
                 let observed = when(sample.observed_at)?;
-                if frames.len() >= MAX_HISTORY_SAMPLES
+                if received >= MAX_HISTORY_SAMPLES
                     || !(start..end).contains(&observed.timestamp_millis())
                 {
                     return None;
@@ -651,6 +664,13 @@ impl Gateway {
                     Fields::Full => {}
                 }
                 frames.push(frame(&metric_data(sample, observed), logical_cpus, fields));
+                received += 1;
+                if let Some(progress) = &progress
+                    && (received == 1 || frames.len() == HISTORY_PROGRESS_BATCH)
+                {
+                    progress.send(window, std::mem::take(&mut frames)).await?;
+                    flush.reset();
+                }
             }
             None
         })
@@ -921,6 +941,99 @@ impl Gateway {
             && let Some((_, sender)) = link.process_request.take()
         {
             let _ = sender.send(page);
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::charts::{Fields, HistoryProgress, Window};
+
+    #[tokio::test]
+    async fn delivers_host_and_docker_history_before_the_agent_finishes() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut received) = mpsc::channel(1);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![wire::Capability::MetricHistory as i32],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+        let window = Window {
+            start: 30_000,
+            end: 3_630_000,
+            step: 30,
+        };
+        for fields in [Fields::Host, Fields::Docker] {
+            let request = Uuid::new_v4();
+            let (sender, mut chunks) = mpsc::channel(4);
+            let read = gateway.history(
+                agent,
+                &window,
+                None,
+                fields,
+                Some(HistoryProgress::new(request, sender)),
+            );
+            let peer = async {
+                let Some(ServerPayload::ReadMetricHistory(query)) =
+                    received.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!("expected a metric history request");
+                };
+                let start = std::time::UNIX_EPOCH + Duration::from_millis(30_000);
+                let sample = wire::MetricHistoryChunk {
+                    request_id: query.request_id.clone(),
+                    sample: Some(wire::MetricBatch {
+                        observed_at: Some(start.into()),
+                        host: Some(wire::HostMetrics {
+                            cpu_percent: Some(25.0),
+                            ..Default::default()
+                        }),
+                        containers: vec![wire::ContainerMetrics {
+                            docker_id: "container".into(),
+                            host_cpu_percent: Some(10.0),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let (_, reply) = gateway.history_sender(agent, &sample).unwrap();
+                reply.send(sample).await.unwrap();
+
+                // Leave the simulated agent request open until the first update arrives.
+                let first = tokio::time::timeout(Duration::from_secs(1), chunks.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first["id"], json!(request));
+                assert_eq!(first["data"]["start"], window.start);
+                let frame = &first["data"]["frames"][0];
+                if fields == Fields::Host {
+                    assert_eq!(frame["cpu"], 25.0);
+                } else {
+                    assert_eq!(frame["containers"][0][2], 10.0);
+                }
+
+                let finished = wire::MetricHistoryChunk {
+                    request_id: query.request_id,
+                    done: true,
+                    ..Default::default()
+                };
+                let (_, reply) = gateway.history_sender(agent, &finished).unwrap();
+                reply.send(finished).await.unwrap();
+            };
+            let (final_frames, ()) = tokio::join!(read, peer);
+            assert!(final_frames.unwrap().is_empty());
         }
     }
 }

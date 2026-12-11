@@ -55,6 +55,8 @@ pub enum Command {
         agent: Uuid,
         range: Range,
         probe: Option<Uuid>,
+        #[serde(default)]
+        progress: bool,
     },
     ActivityHistory {
         agent: Uuid,
