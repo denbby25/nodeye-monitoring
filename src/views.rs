@@ -248,6 +248,7 @@ pub fn project_container_rows<'a>(
                         "id",
                         "name",
                         "image",
+                        "nodeye_agent",
                         "state",
                         "health",
                         "started_at",

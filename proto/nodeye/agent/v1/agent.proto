@@ -470,6 +470,7 @@ message ContainerRecord {
   repeated PublishedPort ports = 9;
   optional uint32 restart_count = 10;
   repeated ContainerAddress addresses = 11;
+  bool nodeye_agent = 12;
 }
 
 message ContainerAddress {

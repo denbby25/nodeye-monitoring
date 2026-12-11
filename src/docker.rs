@@ -48,6 +48,25 @@ pub fn exact_docker_id(container: &str) -> bool {
     container.len() == 64 && container.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+pub fn is_agent_image(reference: &str) -> bool {
+    let repository = reference.split('@').next().unwrap_or_default();
+    repository
+        .rsplit_once(':')
+        .map_or(repository, |(name, _)| name)
+        == "ghcr.io/denbby25/nodeye-agent"
+}
+
+pub fn protects_agent(action: ContainerAction, inventory: &Value, target: &str) -> bool {
+    matches!(action, ContainerAction::Stop | ContainerAction::Remove)
+        && inventory["containers"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"] == target
+                    && (item["nodeye_agent"] == true
+                        || item["image"].as_str().is_some_and(is_agent_image))
+            })
+        })
+}
+
 pub fn outcome_state(outcome: i32) -> &'static str {
     match wire::OperationOutcome::try_from(outcome).unwrap_or_default() {
         wire::OperationOutcome::Succeeded => "succeeded",
@@ -292,5 +311,28 @@ mod tests {
             reference_key("localhost:5000/redis"),
             "localhost:5000/redis:latest"
         );
+    }
+
+    #[test]
+    fn protects_current_and_legacy_agents_while_allowing_recreate() {
+        let inventory = json!({"containers": [
+            {"id": "custom-agent", "nodeye_agent": true, "image": "local:agent"},
+            {"id": "legacy-agent", "image": "ghcr.io/denbby25/nodeye-agent:latest"},
+            {"id": "other", "image": "ghcr.io/denbby25/nodeye-agent-demo:latest"},
+        ]});
+        for id in ["custom-agent", "legacy-agent"] {
+            assert!(protects_agent(ContainerAction::Stop, &inventory, id));
+            assert!(protects_agent(ContainerAction::Remove, &inventory, id));
+            assert!(!protects_agent(
+                ContainerAction::PullAndRecreateRunning,
+                &inventory,
+                id
+            ));
+        }
+        assert!(!protects_agent(
+            ContainerAction::Remove,
+            &inventory,
+            "other"
+        ));
     }
 }

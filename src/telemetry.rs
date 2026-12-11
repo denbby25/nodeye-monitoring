@@ -113,6 +113,7 @@ pub fn inventory(value: wire::InventorySnapshot) -> Value {
         })),
         "containers":value.containers.into_iter().map(|item| json!({
             "id":item.docker_id,"name":item.name,"image":item.image_reference,"image_id":item.image_id,
+            "nodeye_agent":item.nodeye_agent || crate::docker::is_agent_image(&item.image_reference),
             "state":wire::ContainerState::try_from(item.state).unwrap_or_default().as_str_name().trim_start_matches("CONTAINER_STATE_").to_ascii_lowercase(),
             "health":wire::ContainerHealth::try_from(item.health).unwrap_or_default().as_str_name().trim_start_matches("CONTAINER_HEALTH_").to_ascii_lowercase(),
             "started_at":when(item.started_at),"exit_code":item.exit_code,"restart_count":item.restart_count,
