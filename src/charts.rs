@@ -12,6 +12,7 @@ pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
 pub const HISTORY_CONCURRENCY_FIELD: &str = "chart_history_concurrency";
 pub const HISTORY_END_FIELD: &str = "chart_history_end";
 pub const MAX_PARALLEL_HISTORY_READS: usize = 10;
+pub const MAX_PARALLEL_DOCKER_HISTORY_READS: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

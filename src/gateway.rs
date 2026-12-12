@@ -24,6 +24,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::{
+    charts::{Fields, MAX_PARALLEL_DOCKER_HISTORY_READS, MAX_PARALLEL_HISTORY_READS},
     operation_stream,
     protocol::{self as wire, ServerFrame, server_frame::Payload as ServerPayload},
 };
@@ -104,6 +105,7 @@ struct Link {
     history: bool,
     history_series: bool,
     parallel_history: bool,
+    parallel_docker_history: bool,
     history_requests: HashMap<Uuid, PendingHistory>,
     prune: bool,
     image_checks: bool,
@@ -126,6 +128,17 @@ pub struct LiveInventory {
 }
 
 impl Link {
+    fn history_concurrency(&self, fields: Fields) -> usize {
+        if !self.history || !self.history_series || *self.cancelled.borrow() {
+            return 1;
+        }
+        match fields {
+            Fields::Host if self.parallel_history => MAX_PARALLEL_HISTORY_READS,
+            Fields::Docker if self.parallel_docker_history => MAX_PARALLEL_DOCKER_HISTORY_READS,
+            _ => 1,
+        }
+    }
+
     fn docker_available(&self) -> bool {
         self.samples
             .back()
@@ -193,6 +206,9 @@ impl Gateway {
                 parallel_history: hello
                     .capabilities
                     .contains(&(wire::Capability::ParallelMetricHistory as i32)),
+                parallel_docker_history: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ParallelDockerMetricHistory as i32)),
                 history_requests: HashMap::new(),
                 prune: hello
                     .capabilities
@@ -580,18 +596,12 @@ impl Gateway {
         }
     }
 
-    pub fn history_concurrency(&self, agent: Uuid) -> usize {
-        let agents = self.agents.lock().expect("agent registry");
-        if agents.get(&agent).is_some_and(|link| {
-            link.history
-                && link.history_series
-                && link.parallel_history
-                && !*link.cancelled.borrow()
-        }) {
-            crate::charts::MAX_PARALLEL_HISTORY_READS
-        } else {
-            1
-        }
+    pub fn history_concurrency(&self, agent: Uuid, fields: Fields) -> usize {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .map_or(1, |link| link.history_concurrency(fields))
     }
 
     pub async fn history(
@@ -603,7 +613,7 @@ impl Gateway {
         progress: Option<crate::charts::HistoryProgress>,
         chart: Option<crate::charts::Selection>,
     ) -> Result<Vec<Value>, Problem> {
-        use crate::charts::{Fields, MAX_PARALLEL_HISTORY_READS, Window, frame};
+        use crate::charts::{Window, frame};
 
         let Window { start, end, step } = *window;
         let id = Uuid::new_v4();
@@ -628,10 +638,14 @@ impl Gateway {
                     "Update the agent to load charts individually.",
                 ));
             }
-            let parallel = link.parallel_history && fields == Fields::Host && chart.is_some();
+            let limit = if chart.is_some() {
+                link.history_concurrency(fields)
+            } else {
+                1
+            };
+            let parallel = limit > 1;
             if !link.history_requests.is_empty()
-                && (!parallel
-                    || link.history_requests.len() >= MAX_PARALLEL_HISTORY_READS
+                && (link.history_requests.len() >= limit
                     || link
                         .history_requests
                         .values()
@@ -1018,7 +1032,8 @@ mod history_tests {
                 Arc::default(),
             )
             .unwrap();
-        assert!(gateway.history_concurrency(agent) > 1);
+        assert!(gateway.history_concurrency(agent, Fields::Host) > 1);
+        assert_eq!(gateway.history_concurrency(agent, Fields::Docker), 1);
 
         let window = Window {
             start: 30_000,
@@ -1098,6 +1113,87 @@ mod history_tests {
         .await
         .unwrap();
         assert_eq!(cpu.unwrap_err().1, "history_unavailable");
+    }
+
+    #[tokio::test]
+    async fn docker_history_runs_four_series_at_once_with_capable_agents() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut requests) = mpsc::channel(5);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![
+                        wire::Capability::MetricHistory.into(),
+                        wire::Capability::MetricHistorySeries.into(),
+                        wire::Capability::ParallelDockerMetricHistory.into(),
+                    ],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+        assert_eq!(gateway.history_concurrency(agent, Fields::Docker), 4);
+
+        let window = Window {
+            start: 30_000,
+            end: 3_630_000,
+            step: 30,
+        };
+        let read = |series| {
+            gateway.history(
+                agent,
+                &window,
+                None,
+                Fields::Docker,
+                None,
+                Some(Selection {
+                    series,
+                    gpu_id: None,
+                }),
+            )
+        };
+        let peer = async {
+            let mut pending = Vec::new();
+            for _ in 0..4 {
+                let Some(ServerPayload::ReadMetricHistory(query)) =
+                    requests.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!("expected a metric history request");
+                };
+                assert_eq!(query.fields(), wire::MetricHistoryFields::Docker);
+                pending.push(query.request_id);
+            }
+            assert_eq!(read(Series::DockerCpu).await.unwrap_err().1, "history_busy");
+            for request_id in pending.into_iter().rev() {
+                let done = wire::MetricHistoryChunk {
+                    request_id,
+                    done: true,
+                    ..Default::default()
+                };
+                let (_, reply) = gateway.history_sender(agent, &done).unwrap();
+                reply.send(done).await.unwrap();
+            }
+        };
+        let (cpu, memory, network, disk, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    read(Series::DockerCpu),
+                    read(Series::DockerMemory),
+                    read(Series::DockerNetwork),
+                    read(Series::DockerDiskIo),
+                    peer,
+                )
+            })
+            .await
+            .unwrap();
+        for result in [cpu, memory, network, disk] {
+            assert!(result.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
