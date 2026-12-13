@@ -6,6 +6,7 @@ pub mod charts;
 pub mod commands;
 pub mod dashboard;
 pub mod docker;
+pub mod docker_alerts;
 pub mod enrollment;
 pub mod gateway;
 pub mod image_checks;

@@ -1,0 +1,136 @@
+//! Informational Docker alerts shared by Cloud and self-hosted installations.
+
+use std::collections::HashSet;
+
+use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    alerts::{Category, Details, State},
+    gateway::Gateway,
+    image_checks::{Candidate, ImageStatus},
+};
+
+pub const PRUNE_REMINDER_TIME: &str = "08:00";
+const MIN_UNUSED_IMAGES: u64 = 5;
+
+#[derive(Serialize)]
+pub struct UpdateNotice {
+    pub agent_id: Uuid,
+    pub container: String,
+    pub digest: String,
+}
+
+impl UpdateNotice {
+    pub fn from_scan(gateway: &Gateway, candidate: Candidate, status: ImageStatus) -> Option<Self> {
+        let digest = status.registry_digest.filter(|digest| {
+            status.available
+                && digest.strip_prefix("sha256:").is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })?;
+        let inventory = gateway.inventory(candidate.agent)?;
+        let item = candidate.matching_container(&inventory)?;
+        // The Docker name survives recreation, while the runtime ID changes.
+        let container = item["name"]
+            .as_str()
+            .map(|name| name.trim_start_matches('/'))
+            .filter(|name| !name.is_empty() && name.len() <= 256)
+            .unwrap_or(&candidate.docker_id)
+            .to_owned();
+        Some(Self {
+            agent_id: candidate.agent,
+            container,
+            digest: digest.to_ascii_lowercase(),
+        })
+    }
+}
+
+pub fn update_alert(updates: &[(Uuid, String)]) -> Option<(Details<'static>, String)> {
+    let (agent, container) = updates.first()?;
+    let target = updates.iter().all(|(id, _)| id == agent).then_some(*agent);
+    let message = if updates.len() == 1 {
+        format!("{container} has an update")
+    } else {
+        format!("{} containers have updates", updates.len())
+    };
+    Some((
+        Details {
+            kind: Category::ContainerUpdate,
+            state: State::Info,
+            target_id: target,
+            monitor_kind: None,
+        },
+        message,
+    ))
+}
+
+#[derive(Serialize)]
+pub struct PruneReminder {
+    pub agent_id: Uuid,
+    pub unused: u64,
+}
+
+pub fn prune_reminders(gateway: &Gateway) -> Vec<PruneReminder> {
+    gateway
+        .inventories()
+        .into_iter()
+        .filter_map(|(agent_id, inventory)| {
+            let unused = unused_images(&inventory.data["resources"]);
+            (unused >= MIN_UNUSED_IMAGES).then_some(PruneReminder { agent_id, unused })
+        })
+        .collect()
+}
+
+fn unused_images(resources: &Value) -> u64 {
+    resources["images_usage"]["unused"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            // Inventory lists may contain several tags for one image ID.
+            resources["images"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["unused"] == true)
+                .filter_map(|item| item["id"].as_str().filter(|id| !id.is_empty()))
+                .collect::<HashSet<_>>()
+                .len() as u64
+        })
+}
+
+pub fn prune_alert(agent: Uuid, name: &str, unused: u64) -> (Details<'static>, String) {
+    (
+        Details {
+            kind: Category::ContainerPruneReminder,
+            state: State::Info,
+            target_id: Some(agent),
+            monitor_kind: None,
+        },
+        format!("{unused} unused Docker images can be pruned on {name}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unused_images_use_the_summary_or_count_distinct_unused_ids() {
+        let mut resources = json!({
+            "images": {"items": [
+                {"id":"old","name":"old:latest","unused":true},
+                {"id":"old","name":"old:v1","unused":true},
+                {"id":"another","unused":true},
+                {"id":"used","unused":false},
+                {"id":"unknown"}
+            ]}
+        });
+        assert_eq!(unused_images(&resources), 2);
+        resources["images_usage"] = json!({"unused": 7});
+        assert_eq!(unused_images(&resources), 7);
+        resources["images_usage"] = json!({"unused": 0});
+        assert_eq!(unused_images(&resources), 0);
+    }
+}

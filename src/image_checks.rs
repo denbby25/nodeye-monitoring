@@ -58,9 +58,14 @@ impl Default for Checks {
 }
 
 pub struct CheckedImage<'a> {
-    pub available: bool,
+    pub status: ImageStatus,
     _reference: OwnedMutexGuard<Instant>,
     _permit: SemaphorePermit<'a>,
+}
+
+pub struct ImageStatus {
+    pub available: bool,
+    pub registry_digest: Option<String>,
 }
 
 impl Checks {
@@ -91,15 +96,16 @@ impl Checks {
         let permit = self.slots.acquire().await.expect("image check slots");
         let checked = gateway.check_image(agent, &candidate.docker_id).await;
         *next = Instant::now() + REQUEST_SPACING;
-        let available = checked
-            .filter(|result| {
-                result.image_reference == candidate.reference
-                    || reference_key(&result.image_reference) == reference_key(&candidate.reference)
-            })
-            .and_then(|result| result.update_available)?;
+        let result = checked.filter(|result| {
+            result.image_reference == candidate.reference
+                || reference_key(&result.image_reference) == reference_key(&candidate.reference)
+        })?;
         // Keep successive checks ordered until the adapter finishes persisting the result.
         Some(CheckedImage {
-            available,
+            status: ImageStatus {
+                available: result.update_available?,
+                registry_digest: result.registry_digest,
+            },
             _reference: next,
             _permit: permit,
         })
@@ -130,13 +136,14 @@ pub fn scan_candidates(
 }
 
 impl Candidate {
-    pub fn in_inventory(&self, inventory: &LiveInventory) -> bool {
+    pub(crate) fn matching_container<'a>(&self, inventory: &'a LiveInventory) -> Option<&'a Value> {
         inventory.data["containers"]
-            .as_array()
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item["id"] == self.docker_id && item["image"] == self.reference)
-            })
+            .as_array()?
+            .iter()
+            .find(|item| item["id"] == self.docker_id && item["image"] == self.reference)
+    }
+
+    pub fn in_inventory(&self, inventory: &LiveInventory) -> bool {
+        self.matching_container(inventory).is_some()
     }
 }

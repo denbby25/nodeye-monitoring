@@ -32,6 +32,10 @@ pub struct Settings {
     container_unhealthy: bool,
     #[serde(default = "default_true")]
     container_restart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container_updates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container_prune_reminder: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -49,6 +53,33 @@ struct Threshold {
 impl Settings {
     pub fn normalize(&mut self) {
         self.uptime.get_or_insert(true);
+        self.container_updates.get_or_insert(true);
+        self.container_prune_reminder.get_or_insert(true);
+    }
+
+    pub fn has_omitted_switches(&self) -> bool {
+        self.uptime.is_none()
+            || self.container_updates.is_none()
+            || self.container_prune_reminder.is_none()
+    }
+
+    pub fn preserve_omitted(&mut self, stored: Self) {
+        self.uptime = self.uptime.or(stored.uptime);
+        self.container_updates = self.container_updates.or(stored.container_updates);
+        self.container_prune_reminder = self
+            .container_prune_reminder
+            .or(stored.container_prune_reminder);
+        self.server_timeout_seconds = self
+            .server_timeout_seconds
+            .or(stored.server_timeout_seconds);
+    }
+
+    pub fn docker_updates_enabled(&self) -> bool {
+        self.enabled && self.container_updates.unwrap_or(true)
+    }
+
+    pub fn docker_prune_reminder_enabled(&self) -> bool {
+        self.enabled && self.container_prune_reminder.unwrap_or(true)
     }
 
     pub fn thresholds_valid(&self) -> bool {
@@ -86,6 +117,8 @@ pub enum Category {
     Storage,
     ContainerHealth,
     ContainerRestart,
+    ContainerUpdate,
+    ContainerPruneReminder,
     UptimeCheck,
     TlsCertificate,
 }
@@ -96,6 +129,7 @@ pub enum State {
     Down,
     Up,
     Warning,
+    Info,
 }
 
 #[derive(Serialize)]
@@ -103,7 +137,8 @@ pub enum State {
 pub struct Details<'a> {
     pub kind: Category,
     pub state: State,
-    pub target_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<Uuid>,
     pub monitor_kind: Option<&'a str>,
 }
 
