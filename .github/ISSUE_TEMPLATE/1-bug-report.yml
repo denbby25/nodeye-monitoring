@@ -1,0 +1,51 @@
+name: Bug report
+description: Report unexpected behavior in the shared Nodeye Monitoring crate.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/denbby25/nodeye-monitoring/issues?q=is%3Aissue) before opening a report. Follow the [security policy](https://github.com/denbby25/nodeye-monitoring/security/policy) to report vulnerabilities privately.
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: What happened?
+      description: Describe the affected rule, API, or protocol behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest example you can share, such as a test case or a sequence of calls. Use sample data in place of real monitoring data.
+    validations:
+      required: true
+
+  - type: input
+    id: crate-version
+    attributes:
+      label: Monitoring crate version or revision
+      description: Provide the crate version or Git commit. If you only know the consuming application and version, enter them here.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Affected consumer and environment
+      description: Include the application version, Rust toolchain, or OS when relevant. For protocol issues, include both peers’ versions if known.
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Error output or other evidence
+      description: Share relevant excerpts. Remove credentials, tokens, and identifying information about hosts, workspaces, or containers before posting.
