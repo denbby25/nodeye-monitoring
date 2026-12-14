@@ -47,13 +47,29 @@ impl UpdateNotice {
     }
 }
 
-pub fn update_alert(updates: &[(Uuid, String)]) -> Option<(Details<'static>, String)> {
-    let (agent, container) = updates.first()?;
-    let target = updates.iter().all(|(id, _)| id == agent).then_some(*agent);
-    let message = if updates.len() == 1 {
-        format!("{container} has an update")
-    } else {
-        format!("{} containers have updates", updates.len())
+/// Checked updates are in detection order. The database can return fresh claims in any order.
+pub fn update_alert(
+    checked: &[UpdateNotice],
+    fresh: &[(Uuid, String, String)],
+) -> Option<(Details<'static>, String)> {
+    let claims: HashSet<_> = fresh
+        .iter()
+        .map(|(agent, container, digest)| (*agent, container.as_str(), digest.as_str()))
+        .collect();
+    let latest = checked.iter().rev().find(|notice| {
+        claims.contains(&(
+            notice.agent_id,
+            notice.container.as_str(),
+            notice.digest.as_str(),
+        ))
+    })?;
+    let agent = latest.agent_id;
+    let target = fresh.iter().all(|(id, _, _)| *id == agent).then_some(agent);
+    let container = &latest.container;
+    let message = match fresh.len() - 1 {
+        0 => format!("{container} has an update"),
+        1 => format!("{container} and 1 other container have updates"),
+        others => format!("{container} and {others} other containers have updates"),
     };
     Some((
         Details {
@@ -115,6 +131,28 @@ pub fn prune_alert(agent: Uuid, name: &str, unused: u64) -> (Details<'static>, S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn update_alert_names_the_latest_fresh_container() {
+        let agent = Uuid::new_v4();
+        let checked =
+            ["redis", "postgres", "Portainer", "already-notified"].map(|container| UpdateNotice {
+                agent_id: agent,
+                container: container.into(),
+                digest: "v1".into(),
+            });
+        let fresh = ["Portainer", "redis", "postgres"]
+            .map(|container| (agent, container.into(), "v1".into()));
+        assert_eq!(
+            update_alert(&checked, &fresh).unwrap().1,
+            "Portainer and 2 other containers have updates"
+        );
+        assert_eq!(
+            update_alert(&checked, &fresh[..1]).unwrap().1,
+            "Portainer has an update"
+        );
+        assert!(update_alert(&checked, &[]).is_none());
+    }
 
     #[test]
     fn unused_images_use_the_summary_or_count_distinct_unused_ids() {
