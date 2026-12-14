@@ -1,51 +1,60 @@
 name: Bug report
-description: Report unexpected behavior in the shared Nodeye Monitoring crate.
+description: Report a problem in the shared Rust crate or agent protocol.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Search [existing issues](https://github.com/denbby25/nodeye-monitoring/issues?q=is%3Aissue) before opening a report. Follow the [security policy](https://github.com/denbby25/nodeye-monitoring/security/policy) to report vulnerabilities privately.
+        Check [open and closed issues](https://github.com/denbby25/nodeye-monitoring/issues?q=is%3Aissue) for the same problem. Use the [security policy](https://github.com/denbby25/nodeye-monitoring/security/policy) for private vulnerability reports.
+        For issues specific to one application, use the [Server tracker](https://github.com/denbby25/nodeye-server/issues) or [Agent tracker](https://github.com/denbby25/nodeye-agent/issues) where applicable.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Agent protocol or gateway
+        - Telemetry, charts, or dashboard views
+        - Uptime settings or history
+        - Docker or image checks
+        - Alerts
+        - WebSocket commands or subscriptions
+        - Other or unsure
+    validations:
+      required: true
 
   - type: textarea
-    id: actual-behavior
+    id: behavior
     attributes:
       label: What happened?
-      description: Describe the affected rule, API, or protocol behavior.
+      description: Explain what you observed and what you expected to see.
     validations:
       required: true
 
   - type: textarea
-    id: expected-behavior
+    id: reproduction
     attributes:
-      label: What did you expect to happen?
-    validations:
-      required: true
-
-  - type: textarea
-    id: steps-to-reproduce
-    attributes:
-      label: Steps to reproduce
-      description: Provide the smallest example you can share, such as a test case or a sequence of calls. Use sample data in place of real monitoring data.
+      label: How can we reproduce it?
+      description: Share the shortest sequence you can, including how often it happens. If you have no repeatable steps, describe what led up to it.
     validations:
       required: true
 
   - type: input
-    id: crate-version
+    id: version
     attributes:
-      label: Monitoring crate version or revision
-      description: Provide the crate version or Git commit. If you only know the consuming application and version, enter them here.
+      label: Crate revision or affected application version
+      description: Use the crate version or Git revision if known. Otherwise, give the affected Nodeye application and its version.
     validations:
       required: true
 
   - type: textarea
-    id: environment
+    id: setup
     attributes:
-      label: Affected consumer and environment
-      description: Include the application version, Rust toolchain, or OS when relevant. For protocol issues, include both peers’ versions if known.
+      label: Affected consumer or peer
+      description: Name the application and version. For a protocol issue, include the versions of both peers if known. Add the Rust toolchain for build failures.
 
   - type: textarea
-    id: diagnostics
+    id: evidence
     attributes:
-      label: Error output or other evidence
-      description: Share relevant excerpts. Remove credentials, tokens, and identifying information about hosts, workspaces, or containers before posting.
+      label: Logs, screenshots, or other evidence
+      description: Share a failing test, short error excerpt, or sanitized sample. Replace real host, workspace, and container data with fixtures.

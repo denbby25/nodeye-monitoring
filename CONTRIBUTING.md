@@ -1,10 +1,12 @@
 # Contributing to Nodeye Monitoring
 
-This crate contains the monitoring rules and contracts shared by Nodeye Server, Nodeye Agent, and the Nodeye Cloud API. Use the [issue chooser](https://github.com/denbby25/nodeye-monitoring/issues/new/choose) for changes to the shared crate. For issues specific to the [self-hosted server](https://github.com/denbby25/nodeye-server/issues) or the [Linux agent](https://github.com/denbby25/nodeye-agent/issues), report them in the affected repository.
+This Rust crate owns shared monitoring rules, uptime settings, WebSocket commands, and the agent gRPC contract. Use this repository for shared changes. Report application-specific issues in [Nodeye Server](https://github.com/denbby25/nodeye-server/issues) or [Nodeye Agent](https://github.com/denbby25/nodeye-agent/issues).
 
-## Local checks
+Small fixes and documentation improvements can go straight to a pull request. For a larger change, open a [feature request](https://github.com/denbby25/nodeye-monitoring/issues/new?template=2-feature-request.yml) first so we can agree on the behavior.
 
-Use the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml). Run these commands from the checkout root.
+## Run the local checks
+
+Use the [pinned Rust toolchain](rust-toolchain.toml) and run these commands from the repository root.
 
 ```sh
 cargo fmt --all --check
@@ -12,10 +14,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-## Shared changes
+## Open a pull request
 
-The versioned [agent protobuf contract](proto/nodeye/agent/v1/agent.proto) is the source for generated gRPC bindings. Give new fields unused numbers and reserve removed field names and numbers. Preserve behavior for peers that omit new fields or lack new capabilities.
-
-Run local checks in Nodeye Server, Nodeye Agent, and the Nodeye Cloud API for changes to the protobuf or uptime settings. In the pull request, list the consumers you checked and describe any compatibility impact. Keep credentials, enrollment tokens, and live monitoring data out of examples and fixtures.
+- Describe the change, the affected applications, and the checks you ran. Link a related issue if there is one.
+- For [agent protobuf](proto/nodeye/agent/v1/agent.proto) changes, give new fields fresh numbers, reserve removed names and numbers, and check behavior with an older peer.
+- When shared behavior changes, check Nodeye Server, Nodeye Agent, and the Nodeye Cloud API against the local crate. Use the [local checkout setup](https://github.com/denbby25/nodeye-server/blob/main/docs/development.md#shared-monitoring-library).
 
 Follow the [code of conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for private vulnerability reports.

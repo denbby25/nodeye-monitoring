@@ -1,7 +1,17 @@
 # Security policy
 
-## Report a vulnerability
+## Report a vulnerability privately
 
-Open the repository’s **Security and quality** tab and select **Report a vulnerability** when available. If the option is unavailable, email [support@nodeye.app](mailto:support@nodeye.app) to request a private reporting channel before sharing details. Keep vulnerability details out of public issues and pull requests.
+Go to [GitHub Security Advisories](https://github.com/denbby25/nodeye-monitoring/security/advisories) and select **Report a vulnerability** if available. Otherwise, email [support@nodeye.app](mailto:support@nodeye.app) to arrange a private channel. Keep vulnerability details and fixes out of public issues and pull requests while maintainers investigate.
 
-Include the affected crate version or Git commit, the consuming Nodeye application and its version if known, the affected component, and the potential impact. Provide enough detail to verify the report and redact enrollment tokens, credentials, private keys, and identifiable host, workspace, or container data.
+## What to include
+
+- Crate version or commit, plus the affected consumer and version. For a gRPC issue, include both peer versions if known.
+- The affected shared rule, command, or protocol message and how it changes what a caller can see or do.
+- The conditions and steps that let maintainers confirm the issue in a local setup. For a dependency warning, explain how the affected code is used by Nodeye.
+
+Remove tokens, credentials, private keys, and identifying host, workspace, or container data from attachments and logs.
+
+## Affected versions and scope
+
+Start with the newest shared crate revision you can test. Choose this repository when the issue comes from shared monitoring behavior, command handling, or the versioned agent protocol. Use the affected application’s policy when the issue is specific to that application.

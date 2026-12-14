@@ -1,11 +1,7 @@
-## Summary
+## What changed?
 
-<!-- Describe the shared behavior or contract that changes, why it is needed, and any related issue. -->
+<!-- Describe the change and why it helps. Link an issue if one exists. -->
 
-## Validation
+## How did you check it?
 
-<!-- List the checks you ran and their results. For protobuf or uptime settings changes, include the checks run in Server, Agent, and the Cloud API. -->
-
-## Consumer compatibility
-
-<!-- If relevant, describe the impact on existing consumers, older peers, and rollout order. -->
+<!-- Name the checks you ran and the consumers you tested. Describe compatibility with older peers or any rollout order that matters. -->
