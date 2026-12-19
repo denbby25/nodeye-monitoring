@@ -128,7 +128,7 @@ message StorageCursor {
 
 message StorageEntry {
   string name = 1;
-  uint64 bytes = 2; // blocks allocated to this entry
+  uint64 bytes = 2; // allocated bytes, including a directory's descendants on the same mount
   bool directory = 3;
 }
 
