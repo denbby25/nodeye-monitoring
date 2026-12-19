@@ -28,3 +28,5 @@ pub mod protocol {
 
 #[doc(hidden)]
 pub mod fixtures;
+
+pub mod vulnerabilities;

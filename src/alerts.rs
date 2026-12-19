@@ -36,6 +36,8 @@ pub struct Settings {
     container_updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     container_prune_reminder: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vulnerabilities: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -53,18 +55,21 @@ struct Threshold {
 impl Settings {
     pub fn normalize(&mut self) {
         self.uptime.get_or_insert(true);
+        self.vulnerabilities.get_or_insert(true);
         self.container_updates.get_or_insert(true);
         self.container_prune_reminder.get_or_insert(true);
     }
 
     pub fn has_omitted_switches(&self) -> bool {
-        self.uptime.is_none()
+        self.vulnerabilities.is_none()
+            || self.uptime.is_none()
             || self.container_updates.is_none()
             || self.container_prune_reminder.is_none()
     }
 
     pub fn preserve_omitted(&mut self, stored: Self) {
         self.uptime = self.uptime.or(stored.uptime);
+        self.vulnerabilities = self.vulnerabilities.or(stored.vulnerabilities);
         self.container_updates = self.container_updates.or(stored.container_updates);
         self.container_prune_reminder = self
             .container_prune_reminder
@@ -80,6 +85,10 @@ impl Settings {
 
     pub fn docker_prune_reminder_enabled(&self) -> bool {
         self.enabled && self.container_prune_reminder.unwrap_or(true)
+    }
+
+    pub fn vulnerabilities_enabled(&self) -> bool {
+        self.enabled && self.vulnerabilities.unwrap_or(true)
     }
 
     pub fn thresholds_valid(&self) -> bool {
@@ -122,6 +131,7 @@ pub enum Category {
     ContainerPruneReminder,
     UptimeCheck,
     TlsCertificate,
+    Vulnerability,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -131,6 +141,7 @@ pub enum State {
     Up,
     Warning,
     Info,
+    Critical,
 }
 
 #[derive(Serialize)]

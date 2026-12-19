@@ -1,6 +1,8 @@
 //! Bounded agent sessions, live samples, and command request routing.
 
 mod activity;
+mod vulnerabilities;
+pub use vulnerabilities::CHECKS_DISABLED;
 pub mod traffic;
 
 pub type LiveOwner = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -75,6 +77,7 @@ pub struct Gateway {
     logs: Mutex<HashMap<(Uuid, Uuid), mpsc::Sender<Value>>>,
     operation_streams: operation_stream::OperationStreams,
     image_checks: Mutex<HashMap<(Uuid, Uuid), oneshot::Sender<wire::ImageCheckResult>>>,
+    vulnerability_scans: Mutex<HashMap<Uuid, vulnerabilities::PendingScan>>,
 }
 
 struct PendingHistory {
@@ -109,6 +112,7 @@ struct Link {
     history_requests: HashMap<Uuid, PendingHistory>,
     prune: bool,
     image_checks: bool,
+    vulnerability_scan: bool,
     uptime: bool,
     uptime_push_url: Option<String>,
     host_processes: bool,
@@ -217,6 +221,9 @@ impl Gateway {
                 image_checks: hello
                     .capabilities
                     .contains(&(wire::Capability::ImageUpdateCheck as i32)),
+                vulnerability_scan: hello
+                    .capabilities
+                    .contains(&(wire::Capability::VulnerabilityScan as i32)),
                 uptime: hello
                     .capabilities
                     .contains(&(wire::Capability::Uptime as i32)),

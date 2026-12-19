@@ -26,6 +26,7 @@ message AgentFrame {
     UptimeResult uptime_result = 11;
     HostProcessPage host_process_page = 12;
     ActivityHistory activity_history = 13;
+    VulnerabilityChunk vulnerability_chunk = 14;
   }
 }
 
@@ -45,6 +46,9 @@ message ServerFrame {
     ReadDockerPruneResult read_docker_prune_result = 12;
     ReadHostProcesses read_host_processes = 13;
     ReadActivityHistory read_activity_history = 14;
+    ScanVulnerabilities scan_vulnerabilities = 15;
+    ScanVulnerabilities cancel_vulnerability_scan = 16;
+    VulnerabilityMonitoring vulnerability_monitoring = 17;
   }
 }
 
@@ -91,6 +95,23 @@ enum Capability {
   reserved 21, 22;
   reserved "CAPABILITY_STORAGE_SCAN", "CAPABILITY_STORAGE_REFRESH";
   CAPABILITY_STORAGE_DIRECTORY = 23;
+  CAPABILITY_VULNERABILITY_SCAN = 24;
+}
+
+// Controls hourly database refreshes independently of full scans.
+message VulnerabilityMonitoring {
+  bool enabled = 1;
+}
+
+message ScanVulnerabilities {
+  string request_id = 1;
+}
+
+// Ordered pieces of a single bounded JSON report for the correlated request.
+message VulnerabilityChunk {
+  string request_id = 1;
+  bytes data = 2;
+  bool done = 3;
 }
 
 message ReadActivityHistory {

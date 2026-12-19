@@ -122,6 +122,20 @@ pub enum Command {
     SaveAlertSettings {
         settings: alerts::Settings,
     },
+    Vulnerabilities {
+        agent: Uuid,
+        scope: crate::vulnerabilities::Scope,
+        page: Option<u32>,
+        search: Option<String>,
+        target: Option<String>,
+    },
+    SetVulnerabilityChecks {
+        agent: Uuid,
+        enabled: bool,
+    },
+    ScanVulnerabilities {
+        agent: Uuid,
+    },
     TimeZones,
     SaveAutoUpdates {
         agent: Uuid,
@@ -183,6 +197,9 @@ impl Command {
             Self::RemoveProbe { .. } => "remove_probe",
             Self::AlertSettings => "alert_settings",
             Self::SaveAlertSettings { .. } => "save_alert_settings",
+            Self::Vulnerabilities { .. } => "vulnerabilities",
+            Self::SetVulnerabilityChecks { .. } => "set_vulnerability_checks",
+            Self::ScanVulnerabilities { .. } => "scan_vulnerabilities",
             Self::TimeZones => "time_zones",
             Self::SaveAutoUpdates { .. } => "save_auto_updates",
             Self::OpenLogs { .. } => "open_logs",
