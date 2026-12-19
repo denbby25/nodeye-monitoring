@@ -105,15 +105,17 @@ message VulnerabilityMonitoring {
 
 message ScanVulnerabilities {
   string request_id = 1;
+  bool batched_report = 2;
 }
 
-// Ordered pieces of a single bounded JSON report for the correlated request.
-// A progress update leaves data and done unset.
+// With batched_report, each data frame is a complete JSON batch and the last
+// frame contains the report status. Older peers send pieces of one JSON report.
 message VulnerabilityChunk {
   string request_id = 1;
   bytes data = 2;
   bool done = 3;
   VulnerabilityProgress progress = 4;
+  bool batched_report = 5;
 }
 
 message VulnerabilityProgress {

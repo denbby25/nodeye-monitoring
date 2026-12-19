@@ -7,14 +7,21 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MAX_REPORT: usize = 8 * 1024 * 1024;
+pub const LEGACY_MAX_REPORT: usize = 8 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 128 * 1024;
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// A completed regular scan is due again at the next local midnight.
 pub const DAILY_SCAN: i64 = -1;
 pub const RETRY_INTERVAL: i64 = 30 * 60;
 pub const SCAN_LEASE: i64 = 16 * 60;
-const PAGE_SIZE: usize = 30;
+pub const PAGE_SIZE: usize = 30;
+
+pub fn visible_scan_error(message: &str) -> bool {
+    !matches!(
+        message.trim(),
+        "Scan report exceeded the supported size." | "Trivy report exceeded the supported size."
+    )
+}
 
 /// Start of the current day in the configured time zone, as a UTC instant.
 /// A skipped midnight moves to the first valid instant of the day.
@@ -39,6 +46,71 @@ pub enum Scope {
     Host,
 }
 
+impl Scope {
+    pub fn filter(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Docker => Some("docker"),
+            Self::Host => Some("host"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportSource {
+    Docker,
+    Host,
+}
+
+impl ReportSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Host => "host",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BatchTarget {
+    pub source: ReportSource,
+    pub group_key: String,
+    pub key: String,
+    pub name: String,
+    pub version: String,
+    pub container: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BatchFinding {
+    pub source: ReportSource,
+    pub group_key: String,
+    #[serde(flatten)]
+    pub finding: Finding,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct ReportStatus {
+    pub error: Option<String>,
+    pub docker_error: Option<String>,
+    pub host_error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ReportBatch {
+    Targets(Vec<BatchTarget>),
+    Findings(Vec<BatchFinding>),
+    Complete(ReportStatus),
+}
+
+pub enum ScanResult {
+    Legacy(Report),
+    Batched(ReportStatus),
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Severity {
@@ -47,6 +119,18 @@ pub enum Severity {
     Medium,
     Low,
     Unknown,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,15 +153,17 @@ pub struct Target {
 }
 
 impl Target {
-    fn summary(&self, scope: Scope) -> Value {
-        let critical = self
-            .findings
+    fn critical_count(&self) -> usize {
+        self.findings
             .iter()
             .filter(|finding| finding.severity == Severity::Critical)
-            .count();
+            .count()
+    }
+
+    fn summary(&self, scope: Scope) -> Value {
         json!({"key": self.key, "name": self.name, "version": self.version, "scope": scope,
             "container": self.container, "error": self.error,
-            "findings": self.findings.len(), "critical": critical})
+            "findings": self.findings.len(), "critical": self.critical_count()})
     }
 }
 
@@ -127,6 +213,13 @@ impl Report {
     }
 
     pub fn page(&self, scope: Scope, page: u32, key: Option<&str>, search: Option<&str>) -> Value {
+        let critical_total: usize = self
+            .docker
+            .targets
+            .iter()
+            .chain(&self.host.targets)
+            .map(Target::critical_count)
+            .sum();
         let sections: &[(Scope, &Section)] = match scope {
             Scope::All => &[(Scope::Docker, &self.docker), (Scope::Host, &self.host)],
             Scope::Docker => &[(Scope::Docker, &self.docker)],
@@ -141,6 +234,7 @@ impl Report {
         let error = sections
             .iter()
             .filter_map(|(_, section)| section.error.as_deref())
+            .filter(|message| visible_scan_error(message))
             .collect::<Vec<_>>()
             .join("\n");
         let error = (!error.is_empty()).then_some(error);
@@ -192,7 +286,8 @@ impl Report {
             (rows, None, Vec::new(), count)
         };
         json!({"rows": rows, "target": target, "findings": findings, "error": error,
-            "more": count > start.saturating_add(PAGE_SIZE), "total": count})
+            "more": count > start.saturating_add(PAGE_SIZE), "total": count,
+            "critical_total": critical_total})
     }
 }
 
@@ -244,6 +339,53 @@ mod tests {
         assert_eq!(
             report.page(Scope::Docker, 1, None, None)["total"],
             PAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn critical_total_covers_all_findings_regardless_of_page_or_filter() {
+        let target = |key: &str, critical: usize| Target {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            version: String::new(),
+            container: None,
+            error: None,
+            findings: (0..=critical)
+                .map(|index| Finding {
+                    severity: if index < critical {
+                        Severity::Critical
+                    } else {
+                        Severity::High
+                    },
+                    id: format!("CVE-{index}"),
+                    package: key.to_owned(),
+                    installed: String::new(),
+                    fixed: String::new(),
+                })
+                .collect(),
+        };
+        let report = Report {
+            docker: Section {
+                targets: (0..=PAGE_SIZE)
+                    .map(|index| target(&format!("image-{index:02}"), 4))
+                    .collect(),
+                ..Section::default()
+            },
+            host: Section {
+                targets: vec![target("host-package", 2)],
+                ..Section::default()
+            },
+            ..Report::default()
+        };
+        let page = report.page(Scope::Docker, 2, None, None);
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(page["critical_total"], 126);
+        let filtered = report.page(Scope::Host, 1, None, Some("no matches"));
+        assert_eq!(filtered["total"], 0);
+        assert_eq!(filtered["critical_total"], 126);
+        assert_eq!(
+            Report::default().page(Scope::All, 1, None, None)["critical_total"],
+            0
         );
     }
 

@@ -1,16 +1,17 @@
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{Gateway, Problem, ServerPayload, wire};
-use crate::vulnerabilities::{CHUNK_BYTES, MAX_REPORT, Report, SCAN_TIMEOUT};
+use crate::vulnerabilities::{
+    CHUNK_BYTES, LEGACY_MAX_REPORT, ReportBatch, SCAN_TIMEOUT, ScanResult,
+};
 use wire::vulnerability_progress::Phase;
 
 pub(super) struct PendingScan {
     id: Uuid,
-    data: Vec<u8>,
     progress: Option<wire::VulnerabilityProgress>,
-    sender: oneshot::Sender<Vec<u8>>,
+    sender: mpsc::Sender<wire::VulnerabilityChunk>,
 }
 
 struct Scan<'a> {
@@ -65,22 +66,25 @@ impl Gateway {
         Some(json!({"phase": phase, "image": progress.image, "images": progress.images}))
     }
 
-    pub async fn scan_vulnerabilities(&self, agent: Uuid) -> Option<Report> {
+    pub async fn scan_vulnerabilities<E: Send, F: Future<Output = Result<(), E>> + Send>(
+        &self,
+        agent: Uuid,
+        id: Uuid,
+        mut store: impl FnMut(ReportBatch) -> F + Send,
+    ) -> Result<Option<ScanResult>, E> {
         if !self.can_scan_vulnerabilities(agent) {
-            return None;
+            return Ok(None);
         }
-        let id = Uuid::new_v4();
-        let (sender, receiver) = oneshot::channel();
+        let (sender, mut receiver) = mpsc::channel(4);
         {
             let mut scans = self.vulnerability_scans.lock().expect("pending scans");
             if scans.contains_key(&agent) {
-                return None;
+                return Ok(None);
             }
             scans.insert(
                 agent,
                 PendingScan {
                     id,
-                    data: Vec::new(),
                     progress: None,
                     sender,
                 },
@@ -91,59 +95,98 @@ impl Gateway {
             agent,
             id,
         };
-        self.send(
-            agent,
-            ServerPayload::ScanVulnerabilities(wire::ScanVulnerabilities {
-                request_id: id.to_string(),
-            }),
-        )
-        .ok()?;
-        let report = tokio::time::timeout(SCAN_TIMEOUT, receiver)
-            .await
-            .ok()?
-            .ok()?;
-        serde_json::from_slice(&report).ok()
+        if self
+            .send(
+                agent,
+                ServerPayload::ScanVulnerabilities(wire::ScanVulnerabilities {
+                    request_id: id.to_string(),
+                    batched_report: true,
+                }),
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let result = tokio::time::timeout(SCAN_TIMEOUT, async {
+            let mut legacy = Vec::new();
+            let mut mode = None;
+            while let Some(chunk) = receiver.recv().await {
+                if chunk.data.len() > CHUNK_BYTES
+                    || mode.is_some_and(|batched| batched != chunk.batched_report)
+                {
+                    break;
+                }
+                mode = Some(chunk.batched_report);
+                if chunk.batched_report {
+                    match serde_json::from_slice(&chunk.data) {
+                        Ok(ReportBatch::Complete(status)) if chunk.done => {
+                            return Ok(Some(ScanResult::Batched(status)));
+                        }
+                        Ok(ReportBatch::Complete(_)) | Err(_) => break,
+                        Ok(batch) if !chunk.done => store(batch).await?,
+                        Ok(_) => break,
+                    }
+                } else {
+                    if legacy.len() + chunk.data.len() > LEGACY_MAX_REPORT {
+                        break;
+                    }
+                    legacy.extend(chunk.data);
+                    if chunk.done {
+                        return Ok(serde_json::from_slice(&legacy).ok().map(ScanResult::Legacy));
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .unwrap_or(Ok(None));
+        if !matches!(&result, Ok(Some(_))) {
+            self.cancel_scan(agent, Some(id));
+        }
+        result
     }
 
     pub fn cancel_vulnerability_scan(&self, agent: Uuid) {
-        let scan = self
-            .vulnerability_scans
-            .lock()
-            .expect("pending scans")
-            .remove(&agent);
+        self.cancel_scan(agent, None);
+    }
+
+    fn cancel_scan(&self, agent: Uuid, id: Option<Uuid>) {
+        let scan = {
+            let mut scans = self.vulnerability_scans.lock().expect("pending scans");
+            if id.is_some_and(|id| scans.get(&agent).is_none_or(|scan| scan.id != id)) {
+                return;
+            }
+            scans.remove(&agent)
+        };
         if let Some(scan) = scan {
             let _ = self.send(
                 agent,
                 ServerPayload::CancelVulnerabilityScan(wire::ScanVulnerabilities {
                     request_id: scan.id.to_string(),
+                    ..Default::default()
                 }),
             );
         }
     }
 
-    pub fn accept_vulnerability_chunk(&self, agent: Uuid, chunk: wire::VulnerabilityChunk) {
+    pub async fn accept_vulnerability_chunk(&self, agent: Uuid, chunk: wire::VulnerabilityChunk) {
         let Ok(id) = Uuid::parse_str(&chunk.request_id) else {
             return;
         };
-        let mut scans = self.vulnerability_scans.lock().expect("pending scans");
-        let Some(scan) = scans.get_mut(&agent).filter(|scan| scan.id == id) else {
-            return;
-        };
-        if !chunk.done && chunk.data.is_empty() {
-            if let Some(progress) = chunk.progress {
-                scan.progress = Some(progress);
+        let sender = {
+            let mut scans = self.vulnerability_scans.lock().expect("pending scans");
+            let Some(scan) = scans.get_mut(&agent).filter(|scan| scan.id == id) else {
+                return;
+            };
+            if !chunk.done && chunk.data.is_empty() && !chunk.batched_report {
+                if let Some(progress) = chunk.progress {
+                    scan.progress = Some(progress);
+                }
+                return;
             }
-            return;
-        }
-        if chunk.data.len() > CHUNK_BYTES || scan.data.len() + chunk.data.len() > MAX_REPORT {
-            scans.remove(&agent);
-            return;
-        }
-        scan.data.extend(chunk.data);
-        if chunk.done {
-            let scan = scans.remove(&agent).expect("correlated scan exists");
-            let _ = scan.sender.send(scan.data);
-        }
+            scan.sender.clone()
+        };
+        let _ = sender.send(chunk).await;
     }
 }
 
