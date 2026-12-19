@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub const MAX_COMMAND_BYTES: usize = 160 * 1024;
+pub const INVENTORY_SEARCH_CAPABILITY: &str = "inventory_search";
 
 #[derive(Deserialize)]
 pub struct Request<Local> {
@@ -62,10 +63,14 @@ pub enum Command {
         page: u32,
         #[serde(default)]
         refresh: bool,
+        search: Option<String>,
     },
     DockerInventory {
         agent: Uuid,
         kind: docker::Inventory,
+        search: Option<String>,
+        pagination: Option<docker::InventoryPage>,
+        container: Option<String>,
     },
     PruneDocker {
         agent: Uuid,
@@ -330,7 +335,25 @@ mod wire_tests {
         .unwrap();
         assert!(matches!(
             process.command,
-            Operation::Monitoring(Command::HostProcesses { refresh: false, .. })
+            Operation::Monitoring(Command::HostProcesses {
+                refresh: false,
+                search: None,
+                ..
+            })
+        ));
+        let images = request(&format!(
+            r#""op":"docker_inventory","agent":"{id}","kind":"images""#
+        ))
+        .unwrap();
+        assert!(matches!(
+            images.command,
+            Operation::Monitoring(Command::DockerInventory {
+                kind: docker::Inventory::Images,
+                search: None,
+                pagination: None,
+                container: None,
+                ..
+            })
         ));
         assert!(matches!(
             request(r#""op":"local_settings","enabled":true"#)

@@ -7,7 +7,10 @@ use chrono_tz::Tz;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{docker::Inventory, gateway::LiveInventory};
+use crate::{
+    docker::{Inventory, InventoryPage},
+    gateway::LiveInventory,
+};
 
 pub fn mobile_projection(query: Option<&str>) -> bool {
     query.is_some_and(|query| query.split('&').any(|item| item == "projection=mobile"))
@@ -49,6 +52,7 @@ pub fn mobile_docker_inventory(mut data: Value, kind: &Inventory) -> Value {
                 Inventory::Images => {
                     select_fields(item, &["id", "name", "size", "update_available"])
                 }
+                Inventory::Containers => item.take(),
                 Inventory::Volumes => select_fields(
                     item,
                     &["id", "name", "mountpoint", "driver", "containers", "size"],
@@ -204,14 +208,60 @@ pub fn container_rows<'a>(
     sources: impl IntoIterator<Item = (ContainerServer<'a>, &'a LiveInventory)>,
     container: Option<&str>,
 ) -> Vec<Value> {
-    project_container_rows(sources, container, false)
+    project_container_rows(sources, container, false, "", None).0
 }
 
-pub fn project_container_rows<'a>(
+pub fn docker_container_inventory(
+    server: Option<ContainerServer<'_>>,
+    inventory: Option<&LiveInventory>,
+    mobile: bool,
+    search: &str,
+) -> (Vec<Value>, bool) {
+    let (mut items, _) = project_container_rows(server.zip(inventory), None, mobile, search, None);
+    let limited = items.len() > 500;
+    items.truncate(500);
+    (items, limited)
+}
+
+pub fn docker_container_page(
+    server: ContainerServer<'_>,
+    inventory: Option<&LiveInventory>,
+    mobile: bool,
+    search: &str,
+    pagination: Option<InventoryPage>,
+    container: Option<&str>,
+) -> Value {
+    let (mut items, page) = project_container_rows(
+        Some(server).zip(inventory),
+        container,
+        mobile,
+        search,
+        pagination,
+    );
+    if let Some((page, more)) = page {
+        return json!({"items":items,"page":page,"has_more":more});
+    }
+    let limited = items.len() > 500;
+    items.truncate(500);
+    json!({"items":items,"limited":limited})
+}
+
+pub fn inventory_item_matches(item: &Value, fields: &[&str], search: &str) -> bool {
+    search.is_empty()
+        || fields.iter().any(|field| {
+            item[*field]
+                .as_str()
+                .is_some_and(|value| value.to_lowercase().contains(search))
+        })
+}
+
+fn project_container_rows<'a>(
     sources: impl IntoIterator<Item = (ContainerServer<'a>, &'a LiveInventory)>,
     container: Option<&str>,
     mobile: bool,
-) -> Vec<Value> {
+    search: &str,
+    pagination: Option<InventoryPage>,
+) -> (Vec<Value>, Option<(u32, bool)>) {
     let mut rows: Vec<_> = sources
         .into_iter()
         .flat_map(|(server, inventory)| {
@@ -220,6 +270,7 @@ pub fn project_container_rows<'a>(
                 .into_iter()
                 .flatten()
                 .filter(move |item| container.is_none_or(|id| item["id"] == id))
+                .filter(move |item| inventory_item_matches(item, &["id", "name", "image"], search))
                 .map(move |item| (server, item))
         })
         .collect();
@@ -234,12 +285,21 @@ pub fn project_container_rows<'a>(
     };
     // Keep one extra row so clients can tell whether the 500-row list was truncated.
     const LIMIT: usize = 501;
-    if rows.len() > LIMIT {
-        rows.select_nth_unstable_by(LIMIT, compare);
-        rows.truncate(LIMIT);
+    let (range, page) = match pagination {
+        Some(pagination) => {
+            let (range, page, more) = pagination.rows(rows.len());
+            (range, Some((page, more)))
+        }
+        None => (0..rows.len().min(LIMIT), None),
+    };
+    if rows.len() > range.end {
+        rows.select_nth_unstable_by(range.end, compare);
+        rows.truncate(range.end);
     }
     rows.sort_unstable_by(compare);
-    rows.into_iter()
+    let items = rows
+        .into_iter()
+        .skip(range.start)
         .map(|(server, item)| {
             let mut row = if mobile {
                 select_fields(
@@ -265,7 +325,8 @@ pub fn project_container_rows<'a>(
             row["fresh"] = json!(server.fresh);
             row
         })
-        .collect()
+        .collect();
+    (items, page)
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +349,52 @@ impl ContainerServer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_search_matches_inventory_fields_before_truncating_containers() {
+        let mut containers: Vec<_> = (0..500)
+            .map(|id| json!({"id":id.to_string(),"name":format!("worker-{id}")}))
+            .collect();
+        containers.push(json!({"id":"501","name":"z-service","image":"Example/Reports"}));
+        let inventory = LiveInventory {
+            data: json!({"containers":containers}),
+            resource_revision: Uuid::new_v4(),
+        };
+        let updates = HashMap::new();
+        let server = ContainerServer {
+            id: Uuid::new_v4(),
+            name: "server",
+            fresh: true,
+            updates: &updates,
+        };
+        let (items, limited) = docker_container_inventory(Some(server), Some(&inventory), true, "");
+        assert_eq!(items.len(), 500);
+        assert!(limited);
+        let (items, limited) =
+            docker_container_inventory(Some(server), Some(&inventory), true, "example/reports");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "501");
+        assert!(!limited);
+        let first = serde_json::from_value(json!({"page":1})).unwrap();
+        let first = docker_container_page(server, Some(&inventory), true, "", Some(first), None);
+        assert_eq!(first["items"].as_array().unwrap().len(), 25);
+        assert_eq!(first["has_more"], true);
+        let last = serde_json::from_value(json!({"page":21})).unwrap();
+        let last = docker_container_page(server, Some(&inventory), true, "", Some(last), None);
+        assert_eq!(last["items"].as_array().unwrap().len(), 1);
+        assert_eq!(last["items"][0]["id"], "501");
+        assert_eq!(last["has_more"], false);
+        assert!(inventory_item_matches(
+            &json!({"name":"Example/Reports:latest"}),
+            &["id", "name"],
+            "reports"
+        ));
+        assert!(inventory_item_matches(
+            &json!({"id":"sha256:ABCDEF"}),
+            &["id", "name"],
+            "cdef"
+        ));
+    }
 
     #[test]
     fn mobile_network_inventory_keeps_the_displayed_subnet_and_missing_inventory() {

@@ -1,5 +1,7 @@
 //! Shared Docker monitoring and command rules.
 
+use std::{num::NonZeroU32, ops::Range};
+
 use chrono::{DateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -11,12 +13,33 @@ use crate::{
     protocol::{self as wire, ContainerAction, DockerPrune, DockerPruneResult},
 };
 
+pub const MAX_PROCESS_SEARCH_BYTES: usize = 2048;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Inventory {
+    Containers,
     Volumes,
     Images,
     Networks,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryPage {
+    page: NonZeroU32,
+    #[serde(default)]
+    refresh: bool,
+}
+
+impl InventoryPage {
+    pub fn rows(self, total: usize) -> (Range<usize>, u32, bool) {
+        const SIZE: usize = 25;
+        let last = total.div_ceil(SIZE).max(1);
+        let page = (self.page.get() as usize).min(last);
+        let first = if self.refresh { 0 } else { (page - 1) * SIZE };
+        (first..(page * SIZE).min(total), page as u32, page < last)
+    }
 }
 
 #[derive(Deserialize)]

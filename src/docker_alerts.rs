@@ -82,6 +82,24 @@ pub fn update_alert(
     ))
 }
 
+pub fn auto_update_alert(agent: Uuid, names: &[String]) -> Option<(Details<'static>, String)> {
+    let (first, rest) = names.split_first()?;
+    let message = match rest.len() {
+        0 => format!("{first} was auto updated"),
+        1 => format!("{first} and 1 other was auto updated"),
+        others => format!("{first} and {others} others were auto updated"),
+    };
+    Some((
+        Details {
+            kind: Category::ContainerAutoUpdate,
+            state: State::Info,
+            target_id: Some(agent),
+            monitor_kind: None,
+        },
+        message,
+    ))
+}
+
 #[derive(Serialize)]
 pub struct PruneReminder {
     pub agent_id: Uuid,

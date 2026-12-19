@@ -118,6 +118,7 @@ pub enum Category {
     ContainerHealth,
     ContainerRestart,
     ContainerUpdate,
+    ContainerAutoUpdate,
     ContainerPruneReminder,
     UptimeCheck,
     TlsCertificate,

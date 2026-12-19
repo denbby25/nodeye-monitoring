@@ -150,6 +150,8 @@ message ReadHostProcesses {
   ProcessSort sort = 2;
   uint32 page = 3;
   bool refresh = 4;
+  // Older agents ignore this field and return the regular unfiltered page.
+  string search = 5;
 }
 
 message HostProcessPage {

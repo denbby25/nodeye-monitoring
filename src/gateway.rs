@@ -923,7 +923,10 @@ impl Gateway {
         sort: Sort,
         page: u32,
         refresh: bool,
+        search: Option<String>,
     ) -> Result<(wire::HostProcessPage, bool), Problem> {
+        let search = search.unwrap_or_default();
+        let search = search.trim();
         let (reads, name_sort_available) = {
             let agents = self.agents.lock().expect("agent registry");
             let link = agents
@@ -973,6 +976,7 @@ impl Gateway {
                         sort: sort.into(),
                         page,
                         refresh,
+                        search: search.to_owned(),
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
