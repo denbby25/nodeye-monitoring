@@ -42,7 +42,8 @@ pub fn metric_data(batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
                 }))
             }).collect::<Vec<_>>(),
             "filesystems":host.filesystems.into_iter().map(|disk| json!({
-                "path":disk.path,"capacity":disk.capacity_bytes,"used":disk.used_bytes,"available":disk.available_bytes
+                "path":disk.path,"capacity":disk.capacity_bytes,"used":disk.used_bytes,"available":disk.available_bytes,"scan_revision":disk.scan_revision,
+                "failed_scan_revision":disk.failed_scan_revision
             })).collect::<Vec<_>>()
         })),
         "containers":batch.containers.into_iter().map(|item| json!({

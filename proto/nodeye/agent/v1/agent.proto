@@ -88,6 +88,8 @@ enum Capability {
   CAPABILITY_METRIC_HISTORY_SERIES = 18;
   CAPABILITY_PARALLEL_METRIC_HISTORY = 19;
   CAPABILITY_PARALLEL_DOCKER_METRIC_HISTORY = 20;
+  CAPABILITY_STORAGE_SCAN = 21;
+  CAPABILITY_STORAGE_REFRESH = 22;
 }
 
 message ReadActivityHistory {
@@ -95,6 +97,8 @@ message ReadActivityHistory {
   oneof query {
     ReadProcessPeaks process_peaks = 2;
     ReadDockerEvents docker_events = 3;
+    ReadStorageScan storage_scan = 4;
+    RefreshStorage refresh_storage = 5;
   }
 }
 
@@ -106,12 +110,50 @@ message ReadProcessPeaks {
 
 message ReadDockerEvents {}
 
+// Only addresses saved listings. Never interpret these keys as local paths.
+message ReadStorageScan {
+  string mount = 1;
+  string directory = 2; // relative to mount, empty for the root
+  bool largest = 3;
+  uint32 offset = 4;
+  uint32 limit = 5;
+  bool ascending = 6;
+}
+
+// Mount must match a reported filesystem. The acknowledgement reserves
+// a revision, which is published through FilesystemMetrics after the walk.
+message RefreshStorage {
+  string mount = 1;
+}
+
+message StorageRefresh {
+  int64 revision = 1; // zero if the mount is no longer available
+}
+
+message StorageEntry {
+  string name = 1; // mount-relative path for largest files
+  uint64 bytes = 2;
+  bool directory = 3;
+}
+
+message StorageScan {
+  int64 revision = 1; // zero while the initial scan is pending
+  uint64 bytes = 2;
+  uint32 total = 3;
+  repeated StorageEntry rows = 4;
+  repeated StorageEntry breakdown = 5; // largest entries independent of page
+  bool partial = 6;
+  bool missing = 7;
+}
+
 message ActivityHistory {
   string request_id = 1;
   // An absent result means the history could not be read.
   oneof result {
     ProcessPeaks process_peaks = 2;
     DockerEvents docker_events = 3;
+    StorageScan storage_scan = 4;
+    StorageRefresh storage_refresh = 5;
   }
 }
 
@@ -341,6 +383,10 @@ message FilesystemMetrics {
   uint64 used_bytes = 3;
   // Bytes available to an unprivileged writer.
   uint64 available_bytes = 4;
+  // Last committed scan, zero if pending, negative if the initial scan failed.
+  int64 scan_revision = 5;
+  // A failed refresh never invalidates the last successful listing.
+  int64 failed_scan_revision = 6;
 }
 
 message NetworkMetrics {

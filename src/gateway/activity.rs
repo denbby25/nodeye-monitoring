@@ -20,7 +20,19 @@ impl Gateway {
                 .get_mut(&agent)
                 .filter(|link| !*link.cancelled.borrow())
                 .ok_or(Problem::OFFLINE)?;
-            if !link.activity_history {
+            if matches!(query, wire::read_activity_history::Query::RefreshStorage(_))
+                && !link.storage_refresh
+            {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to refresh storage scans.",
+                ));
+            }
+            if !link.activity_history
+                || (matches!(query, wire::read_activity_history::Query::StorageScan(_))
+                    && !link.storage_scan)
+            {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",

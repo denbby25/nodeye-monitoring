@@ -116,6 +116,8 @@ struct Link {
     process_reads: Arc<tokio::sync::Mutex<()>>,
     process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
     activity_history: bool,
+    storage_scan: bool,
+    storage_refresh: bool,
     activity_request: Option<(Uuid, oneshot::Sender<wire::ActivityHistory>)>,
     active_prune: Option<(Uuid, oneshot::Sender<wire::DockerPruneResult>)>,
     samples: VecDeque<Arc<Value>>,
@@ -232,6 +234,12 @@ impl Gateway {
                     .contains(&(wire::Capability::HostProcessNameSort as i32)),
                 process_reads: Default::default(),
                 process_request: None,
+                storage_refresh: hello
+                    .capabilities
+                    .contains(&(wire::Capability::StorageRefresh as i32)),
+                storage_scan: hello
+                    .capabilities
+                    .contains(&(wire::Capability::StorageScan as i32)),
                 activity_history: hello
                     .capabilities
                     .contains(&(wire::Capability::ActivityHistory as i32)),
