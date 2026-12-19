@@ -1,12 +1,15 @@
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{Gateway, Problem, ServerPayload, wire};
 use crate::vulnerabilities::{CHUNK_BYTES, MAX_REPORT, Report, SCAN_TIMEOUT};
+use wire::vulnerability_progress::Phase;
 
 pub(super) struct PendingScan {
     id: Uuid,
     data: Vec<u8>,
+    progress: Option<wire::VulnerabilityProgress>,
     sender: oneshot::Sender<Vec<u8>>,
 }
 
@@ -48,6 +51,20 @@ impl Gateway {
         )
     }
 
+    /// Latest live progress for this agent's outstanding request, if reported.
+    pub fn vulnerability_progress(&self, agent: Uuid) -> Option<Value> {
+        let scans = self.vulnerability_scans.lock().expect("pending scans");
+        let progress = scans.get(&agent)?.progress.as_ref()?;
+        let phase = match progress.phase() {
+            Phase::Databases => "databases",
+            Phase::HostPackages => "host_packages",
+            Phase::DockerImages => "docker_images",
+            Phase::Report => "report",
+            Phase::Unspecified => return None,
+        };
+        Some(json!({"phase": phase, "image": progress.image, "images": progress.images}))
+    }
+
     pub async fn scan_vulnerabilities(&self, agent: Uuid) -> Option<Report> {
         if !self.can_scan_vulnerabilities(agent) {
             return None;
@@ -64,6 +81,7 @@ impl Gateway {
                 PendingScan {
                     id,
                     data: Vec::new(),
+                    progress: None,
                     sender,
                 },
             );
@@ -111,6 +129,12 @@ impl Gateway {
         let Some(scan) = scans.get_mut(&agent).filter(|scan| scan.id == id) else {
             return;
         };
+        if !chunk.done && chunk.data.is_empty() {
+            if let Some(progress) = chunk.progress {
+                scan.progress = Some(progress);
+            }
+            return;
+        }
         if chunk.data.len() > CHUNK_BYTES || scan.data.len() + chunk.data.len() > MAX_REPORT {
             scans.remove(&agent);
             return;

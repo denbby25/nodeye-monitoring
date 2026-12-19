@@ -108,10 +108,25 @@ message ScanVulnerabilities {
 }
 
 // Ordered pieces of a single bounded JSON report for the correlated request.
+// A progress update leaves data and done unset.
 message VulnerabilityChunk {
   string request_id = 1;
   bytes data = 2;
   bool done = 3;
+  VulnerabilityProgress progress = 4;
+}
+
+message VulnerabilityProgress {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    DATABASES = 1;
+    HOST_PACKAGES = 2;
+    DOCKER_IMAGES = 3;
+    REPORT = 4;
+  }
+  Phase phase = 1;
+  uint32 image = 2;
+  uint32 images = 3;
 }
 
 message ReadActivityHistory {
