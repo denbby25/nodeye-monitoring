@@ -88,17 +88,19 @@ enum Capability {
   CAPABILITY_METRIC_HISTORY_SERIES = 18;
   CAPABILITY_PARALLEL_METRIC_HISTORY = 19;
   CAPABILITY_PARALLEL_DOCKER_METRIC_HISTORY = 20;
-  CAPABILITY_STORAGE_SCAN = 21;
-  CAPABILITY_STORAGE_REFRESH = 22;
+  reserved 21, 22;
+  reserved "CAPABILITY_STORAGE_SCAN", "CAPABILITY_STORAGE_REFRESH";
+  CAPABILITY_STORAGE_DIRECTORY = 23;
 }
 
 message ReadActivityHistory {
   string request_id = 1;
+  reserved 4, 5;
+  reserved "storage_scan", "refresh_storage";
   oneof query {
     ReadProcessPeaks process_peaks = 2;
     ReadDockerEvents docker_events = 3;
-    ReadStorageScan storage_scan = 4;
-    RefreshStorage refresh_storage = 5;
+    ReadStorageDirectory storage_directory = 6;
   }
 }
 
@@ -110,50 +112,50 @@ message ReadProcessPeaks {
 
 message ReadDockerEvents {}
 
-// Only addresses saved listings. Never interpret these keys as local paths.
-message ReadStorageScan {
+// Reads an agent-reported mount. The directory is relative to that mount.
+message ReadStorageDirectory {
   string mount = 1;
-  string directory = 2; // relative to mount, empty for the root
-  bool largest = 3;
-  uint32 offset = 4;
-  uint32 limit = 5;
-  bool ascending = 6;
+  string directory = 2;
+  uint32 limit = 3;
+  StorageCursor after = 4;
 }
 
-// Mount must match a reported filesystem. The acknowledgement reserves
-// a revision, which is published through FilesystemMetrics after the walk.
-message RefreshStorage {
-  string mount = 1;
-}
-
-message StorageRefresh {
-  int64 revision = 1; // zero if the mount is no longer available
+// The last visible row, ordered by bytes descending and name ascending.
+message StorageCursor {
+  uint64 bytes = 1;
+  string name = 2;
 }
 
 message StorageEntry {
-  string name = 1; // mount-relative path for largest files
-  uint64 bytes = 2;
+  string name = 1;
+  uint64 bytes = 2; // blocks allocated to this entry
   bool directory = 3;
 }
 
-message StorageScan {
-  int64 revision = 1; // zero while the initial scan is pending
-  uint64 bytes = 2;
-  uint32 total = 3;
-  repeated StorageEntry rows = 4;
-  repeated StorageEntry breakdown = 5; // largest entries independent of page
-  bool partial = 6;
-  bool missing = 7;
+enum StorageReadError {
+  STORAGE_READ_ERROR_UNSPECIFIED = 0;
+  STORAGE_READ_ERROR_DIRECTORY_UNAVAILABLE = 1;
+  STORAGE_READ_ERROR_READ_FAILED = 2;
+  STORAGE_READ_ERROR_TIMED_OUT = 3;
+  STORAGE_READ_ERROR_BUSY = 4;
+}
+
+message StoragePage {
+  repeated StorageEntry rows = 1;
+  StorageCursor next = 2;
+  bool partial = 3;
+  StorageReadError error = 4;
 }
 
 message ActivityHistory {
   string request_id = 1;
-  // An absent result means the history could not be read.
+  reserved 4, 5;
+  reserved "storage_scan", "storage_refresh";
+  // An absent result means the request could not be completed.
   oneof result {
     ProcessPeaks process_peaks = 2;
     DockerEvents docker_events = 3;
-    StorageScan storage_scan = 4;
-    StorageRefresh storage_refresh = 5;
+    StoragePage storage_directory = 6;
   }
 }
 
@@ -383,10 +385,8 @@ message FilesystemMetrics {
   uint64 used_bytes = 3;
   // Bytes available to an unprivileged writer.
   uint64 available_bytes = 4;
-  // Last committed scan, zero if pending, negative if the initial scan failed.
-  int64 scan_revision = 5;
-  // A failed refresh never invalidates the last successful listing.
-  int64 failed_scan_revision = 6;
+  reserved 5, 6;
+  reserved "scan_revision", "failed_scan_revision";
 }
 
 message NetworkMetrics {

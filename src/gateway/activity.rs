@@ -12,6 +12,10 @@ impl Gateway {
         agent: Uuid,
         query: wire::read_activity_history::Query,
     ) -> Result<wire::activity_history::Result, Problem> {
+        let storage = matches!(
+            query,
+            wire::read_activity_history::Query::StorageDirectory(_)
+        );
         let id = Uuid::new_v4();
         let (sender, receiver) = oneshot::channel();
         {
@@ -20,19 +24,14 @@ impl Gateway {
                 .get_mut(&agent)
                 .filter(|link| !*link.cancelled.borrow())
                 .ok_or(Problem::OFFLINE)?;
-            if matches!(query, wire::read_activity_history::Query::RefreshStorage(_))
-                && !link.storage_refresh
-            {
+            if storage && !link.storage_directory {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
-                    "Update the agent to refresh storage scans.",
+                    "Update the agent to browse storage.",
                 ));
             }
-            if !link.activity_history
-                || (matches!(query, wire::read_activity_history::Query::StorageScan(_))
-                    && !link.storage_scan)
-            {
+            if !link.activity_history {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
@@ -58,12 +57,28 @@ impl Gateway {
                 .map_err(|_| Problem::OFFLINE)?;
             link.activity_request = Some((id, sender));
         }
-        tokio::time::timeout(Duration::from_secs(10), receiver)
+        let seconds = if storage {
+            crate::activity::STORAGE_READ_SECONDS + 5
+        } else {
+            10
+        };
+        let failure = || {
+            if storage {
+                Problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_read_failed",
+                    "The agent could not load this directory. Try again shortly.",
+                )
+            } else {
+                HISTORY_FAILED
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(seconds), receiver)
             .await
-            .map_err(|_| HISTORY_FAILED)?
+            .map_err(|_| failure())?
             .map_err(|_| Problem::OFFLINE)?
             .result
-            .ok_or(HISTORY_FAILED)
+            .ok_or_else(failure)
     }
 
     pub fn finish_activity(&self, agent: Uuid, response: wire::ActivityHistory) {
@@ -115,5 +130,70 @@ mod tests {
             received.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+    #[tokio::test]
+    async fn relays_a_storage_page_and_its_cursor() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut received) = mpsc::channel(1);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![
+                        wire::Capability::ActivityHistory.into(),
+                        wire::Capability::StorageDirectory.into(),
+                    ],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+
+        let query = serde_json::from_value(serde_json::json!({
+            "kind":"storage_directory", "mount":"/data", "directory":"backups",
+            "after":{"bytes":8192,"name":"previous"}, "limit":1
+        }))
+        .unwrap();
+        let peer = async {
+            let frame = received.recv().await.unwrap().unwrap();
+            let Some(ServerPayload::ReadActivityHistory(request)) = frame.payload else {
+                panic!("expected an activity history request");
+            };
+            let Some(wire::read_activity_history::Query::StorageDirectory(directory)) =
+                request.query
+            else {
+                panic!("expected a directory request");
+            };
+            assert_eq!(directory.directory, "backups");
+            assert_eq!(directory.after.unwrap().name, "previous");
+            gateway.finish_activity(
+                agent,
+                wire::ActivityHistory {
+                    request_id: request.request_id,
+                    result: Some(wire::activity_history::Result::StorageDirectory(
+                        wire::StoragePage {
+                            rows: vec![wire::StorageEntry {
+                                name: "archive".into(),
+                                bytes: 4096,
+                                directory: false,
+                            }],
+                            next: Some(wire::StorageCursor {
+                                bytes: 4096,
+                                name: "archive".into(),
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                },
+            );
+        };
+        let (result, ()) = tokio::join!(crate::activity::read(&gateway, agent, query), peer);
+        let result = result.unwrap();
+        assert_eq!(result["rows"][0]["bytes"], 4096);
+        assert_eq!(result["next"]["name"], "archive");
     }
 }

@@ -11,21 +11,24 @@ use crate::{
     },
 };
 
-pub const STORAGE_LIMIT: usize = 100;
-pub const STORAGE_MIN_BYTES: u64 = 1_000_000;
+pub const STORAGE_PAGE_LIMIT: u32 = 100;
+pub const STORAGE_READ_SECONDS: u64 = 50;
 
-pub fn valid_storage_request(request: &wire::ReadStorageScan) -> bool {
+fn valid_storage_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= 255 && !name.contains(['/', '\0'])
+}
+
+pub fn valid_storage_request(request: &wire::ReadStorageDirectory) -> bool {
     !request.mount.is_empty()
         && request.mount.len() <= 4096
+        && !request.mount.contains('\0')
         && request.directory.len() <= 4096
-        && (!request.largest || request.directory.is_empty())
-        && (request.directory.is_empty()
-            || request
-                .directory
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | "..")))
-        && request.offset < STORAGE_LIMIT as u32
-        && (1..=STORAGE_LIMIT as u32).contains(&request.limit)
+        && (request.directory.is_empty() || request.directory.split('/').all(valid_storage_name))
+        && (1..=STORAGE_PAGE_LIMIT).contains(&request.limit)
+        && request
+            .after
+            .as_ref()
+            .is_none_or(|cursor| valid_storage_name(&cursor.name))
 }
 
 pub const PROCESS_LIMIT: usize = 20;
@@ -41,21 +44,20 @@ pub enum Query {
         end: Option<i64>,
     },
     DockerEvents,
-    RefreshStorage {
-        mount: String,
-    },
-    StorageScan {
+    StorageDirectory {
         mount: String,
         #[serde(default)]
         directory: String,
-        #[serde(default)]
-        largest: bool,
-        #[serde(default)]
-        offset: u32,
         limit: Option<u32>,
-        #[serde(default)]
-        ascending: bool,
+        after: Option<StorageCursor>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCursor {
+    bytes: u64,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -82,31 +84,20 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 metric: metric.into(),
             })
         }
-        Query::RefreshStorage { mount } => {
-            if mount.is_empty() || mount.len() > 4096 {
-                return Err(Problem(
-                    http::StatusCode::BAD_REQUEST,
-                    "invalid_storage_mount",
-                    "Select a mounted filesystem.",
-                ));
-            }
-            Read::RefreshStorage(wire::RefreshStorage { mount })
-        }
-        Query::StorageScan {
+        Query::StorageDirectory {
             mount,
             directory,
-            largest,
-            offset,
             limit,
-            ascending,
+            after,
         } => {
-            let request = wire::ReadStorageScan {
+            let request = wire::ReadStorageDirectory {
                 mount,
                 directory,
-                largest,
-                offset,
                 limit: limit.unwrap_or(20),
-                ascending,
+                after: after.map(|cursor| wire::StorageCursor {
+                    bytes: cursor.bytes,
+                    name: cursor.name,
+                }),
             };
             if !valid_storage_request(&request) {
                 return Err(Problem(
@@ -115,7 +106,7 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                     "Invalid storage path or page.",
                 ));
             }
-            Read::StorageScan(request)
+            Read::StorageDirectory(request)
         }
         Query::DockerEvents => Read::DockerEvents(wire::ReadDockerEvents {}),
     };
@@ -127,29 +118,8 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 .map(|row| json!({"pid": row.pid, "name":row.name,"value":row.value}))
                 .collect::<Vec<_>>()
         })),
-        (Read::RefreshStorage(_), Reply::StorageRefresh(ack)) => {
-            if ack.revision <= 0 {
-                return Err(Problem(
-                    http::StatusCode::CONFLICT,
-                    "mount_unavailable",
-                    "This mount is no longer available.",
-                ));
-            }
-            Ok(json!({"revision":ack.revision}))
-        }
-        (Read::StorageScan(request), Reply::StorageScan(scan)) => {
-            let entries = |rows: Vec<wire::StorageEntry>, limit: usize| {
-                rows.into_iter()
-                .take(limit)
-                .filter(|entry| entry.bytes >= STORAGE_MIN_BYTES && !entry.name.is_empty() && entry.name.len() <= 4096)
-                .map(|entry| json!({"name":entry.name,"bytes":entry.bytes,"directory":entry.directory}))
-                .collect::<Vec<_>>()
-            };
-            Ok(json!({
-                "revision":scan.revision, "bytes":scan.bytes, "total":scan.total.min(STORAGE_LIMIT as u32),
-                "partial":scan.partial, "missing":scan.missing,
-                "rows":entries(scan.rows, request.limit as usize), "breakdown":entries(scan.breakdown, 8)
-            }))
+        (Read::StorageDirectory(request), Reply::StorageDirectory(page)) => {
+            storage_response(request.limit, page)
         }
         (Read::DockerEvents(_), Reply::DockerEvents(events)) => Ok(json!({
             "events": events.rows.into_iter().take(DOCKER_EVENT_LIMIT)
@@ -164,4 +134,47 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         })),
         _ => Err(Problem::UNAVAILABLE),
     }
+}
+
+fn storage_response(limit: u32, page: wire::StoragePage) -> Result<Value, Problem> {
+    use http::StatusCode;
+    use wire::StorageReadError;
+
+    match page.error() {
+        StorageReadError::Unspecified => {}
+        StorageReadError::DirectoryUnavailable => {
+            return Err(Problem(
+                StatusCode::NOT_FOUND,
+                "storage_directory_unavailable",
+                "This directory is no longer available.",
+            ));
+        }
+        StorageReadError::Busy => return Err(Problem::LIMITED),
+        StorageReadError::ReadFailed => {
+            return Err(Problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_read_failed",
+                "Could not read this directory. Check the agent’s access and try again.",
+            ));
+        }
+        StorageReadError::TimedOut => {
+            return Err(Problem(
+                StatusCode::GATEWAY_TIMEOUT,
+                "storage_read_timed_out",
+                "Reading this directory took too long. Try again.",
+            ));
+        }
+    }
+    let rows: Vec<_> = page
+        .rows
+        .into_iter()
+        .take(limit as usize)
+        .filter(|entry| valid_storage_name(&entry.name))
+        .map(|entry| json!({"name":entry.name,"bytes":entry.bytes,"directory":entry.directory}))
+        .collect();
+    let next = page
+        .next
+        .filter(|cursor| valid_storage_name(&cursor.name))
+        .map(|cursor| json!({"bytes":cursor.bytes,"name":cursor.name}));
+    Ok(json!({"partial":page.partial,"rows":rows,"next":next}))
 }
