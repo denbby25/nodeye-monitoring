@@ -45,6 +45,14 @@ impl Gateway {
             .is_some_and(|link| link.vulnerability_scan)
     }
 
+    pub fn can_scan_container_vulnerabilities(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| link.vulnerability_scan && link.targeted_vulnerability_scan)
+    }
+
     pub fn set_vulnerability_monitoring(&self, agent: Uuid, enabled: bool) -> Result<(), Problem> {
         self.send(
             agent,
@@ -70,9 +78,12 @@ impl Gateway {
         &self,
         agent: Uuid,
         id: Uuid,
+        container: Option<&str>,
         mut store: impl FnMut(ReportBatch) -> F + Send,
     ) -> Result<Option<ScanResult>, E> {
-        if !self.can_scan_vulnerabilities(agent) {
+        if !self.can_scan_vulnerabilities(agent)
+            || (container.is_some() && !self.can_scan_container_vulnerabilities(agent))
+        {
             return Ok(None);
         }
         let (sender, mut receiver) = mpsc::channel(4);
@@ -101,6 +112,7 @@ impl Gateway {
                 ServerPayload::ScanVulnerabilities(wire::ScanVulnerabilities {
                     request_id: id.to_string(),
                     batched_report: true,
+                    container_id: container.unwrap_or_default().to_owned(),
                 }),
             )
             .is_err()
@@ -127,7 +139,7 @@ impl Gateway {
                         Ok(_) => break,
                     }
                 } else {
-                    if legacy.len() + chunk.data.len() > LEGACY_MAX_REPORT {
+                    if container.is_some() || legacy.len() + chunk.data.len() > LEGACY_MAX_REPORT {
                         break;
                     }
                     legacy.extend(chunk.data);

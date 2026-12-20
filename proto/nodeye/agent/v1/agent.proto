@@ -98,6 +98,7 @@ enum Capability {
   CAPABILITY_VULNERABILITY_SCAN = 24;
   CAPABILITY_CONTAINER_RECREATE_LOCAL = 25;
   CAPABILITY_REGISTRY_CREDENTIALS = 26;
+  CAPABILITY_TARGETED_VULNERABILITY_SCAN = 27;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -108,6 +109,8 @@ message VulnerabilityMonitoring {
 message ScanVulnerabilities {
   string request_id = 1;
   bool batched_report = 2;
+  // An empty ID requests a full scan. Otherwise scan the image used by this container.
+  string container_id = 3;
 }
 
 // With batched_report, each data frame is a complete JSON batch and the last

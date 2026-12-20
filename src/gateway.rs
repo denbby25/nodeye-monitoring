@@ -115,6 +115,7 @@ struct Link {
     prune: bool,
     image_checks: bool,
     vulnerability_scan: bool,
+    targeted_vulnerability_scan: bool,
     uptime: bool,
     uptime_push_url: Option<String>,
     host_processes: bool,
@@ -232,6 +233,9 @@ impl Gateway {
                 vulnerability_scan: hello
                     .capabilities
                     .contains(&(wire::Capability::VulnerabilityScan as i32)),
+                targeted_vulnerability_scan: hello
+                    .capabilities
+                    .contains(&(wire::Capability::TargetedVulnerabilityScan as i32)),
                 uptime: hello
                     .capabilities
                     .contains(&(wire::Capability::Uptime as i32)),
@@ -839,6 +843,15 @@ impl Gateway {
                 "Update the agent to recreate a container without pulling its image.",
             ));
         }
+        if matches!(&payload, ServerPayload::ScanVulnerabilities(command) if !command.container_id.is_empty())
+            && !(link.vulnerability_scan && link.targeted_vulnerability_scan)
+        {
+            return Err(Problem(
+                StatusCode::CONFLICT,
+                "agent_upgrade_required",
+                "Update the agent to scan an individual Docker image.",
+            ));
+        }
         link.commands
             .try_send(Ok(ServerFrame {
                 payload: Some(payload),
@@ -1096,6 +1109,53 @@ mod compatibility_tests {
             });
             assert!(!format!("{command:?}").contains("private-token"));
             assert_eq!(gateway.send(agent, command).is_ok(), supported);
+            assert_eq!(requests.try_recv().is_ok(), supported);
+        }
+    }
+
+    #[test]
+    fn targeted_vulnerability_scans_require_the_new_agent_capability() {
+        let gateway = Gateway::default();
+        for supported in [false, true] {
+            let agent = Uuid::new_v4();
+            let (commands, mut requests) = mpsc::channel(2);
+            let (cancelled, _receiver) = watch::channel(false);
+            let mut capabilities = vec![wire::Capability::VulnerabilityScan.into()];
+            if supported {
+                capabilities.push(wire::Capability::TargetedVulnerabilityScan.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancelled,
+                    Arc::default(),
+                )
+                .unwrap();
+            assert!(gateway.can_scan_vulnerabilities(agent));
+            assert_eq!(gateway.can_scan_container_vulnerabilities(agent), supported);
+            assert!(
+                gateway
+                    .send(
+                        agent,
+                        ServerPayload::ScanVulnerabilities(wire::ScanVulnerabilities {
+                            batched_report: true,
+                            ..Default::default()
+                        },)
+                    )
+                    .is_ok()
+            );
+            assert!(requests.try_recv().is_ok());
+            let targeted = ServerPayload::ScanVulnerabilities(wire::ScanVulnerabilities {
+                batched_report: true,
+                container_id: "a".repeat(64),
+                ..Default::default()
+            });
+            assert_eq!(gateway.send(agent, targeted).is_ok(), supported);
             assert_eq!(requests.try_recv().is_ok(), supported);
         }
     }
