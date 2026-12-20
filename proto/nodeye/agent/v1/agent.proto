@@ -49,6 +49,7 @@ message ServerFrame {
     ScanVulnerabilities scan_vulnerabilities = 15;
     ScanVulnerabilities cancel_vulnerability_scan = 16;
     VulnerabilityMonitoring vulnerability_monitoring = 17;
+    CancelStorageRead cancel_storage_read = 18;
   }
 }
 
@@ -99,6 +100,7 @@ enum Capability {
   CAPABILITY_CONTAINER_RECREATE_LOCAL = 25;
   CAPABILITY_REGISTRY_CREDENTIALS = 26;
   CAPABILITY_TARGETED_VULNERABILITY_SCAN = 27;
+  CAPABILITY_PROGRESSIVE_STORAGE = 28;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -161,9 +163,15 @@ message ReadStorageDirectory {
   string directory = 2;
   uint32 limit = 3;
   StorageCursor after = 4;
+  // Stream immediate entries first, then measured folder sizes.
+  bool progressive = 5;
 }
 
 // The last visible row, ordered by bytes descending and name ascending.
+message CancelStorageRead {
+  string request_id = 1;
+}
+
 message StorageCursor {
   uint64 bytes = 1;
   string name = 2;
@@ -188,6 +196,8 @@ message StoragePage {
   StorageCursor next = 2;
   bool partial = 3;
   StorageReadError error = 4;
+  bool listing = 5; // directory sizes in these batches are pending
+  bool done = 6; // final frame of a progressive read
 }
 
 message ActivityHistory {

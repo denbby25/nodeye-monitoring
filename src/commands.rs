@@ -66,6 +66,14 @@ pub enum Command {
         agent: Uuid,
         query: activity::Query,
     },
+    ReadStorage {
+        agent: Uuid,
+        mount: String,
+        directory: String,
+    },
+    CancelStorage {
+        request: Uuid,
+    },
     HostProcesses {
         agent: Uuid,
         sort: docker::ProcessSort,
@@ -191,6 +199,8 @@ impl Command {
             Self::SaveDockerFavorite { .. } => "save_docker_favorite",
             Self::ChartHistory(_) => "chart_history",
             Self::ActivityHistory { .. } => "activity_history",
+            Self::ReadStorage { .. } => "read_storage",
+            Self::CancelStorage { .. } => "cancel_storage",
             Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
             Self::PruneDocker { .. } => "prune_docker",

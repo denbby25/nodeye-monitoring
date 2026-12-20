@@ -94,6 +94,7 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 mount,
                 directory,
                 limit: limit.unwrap_or(20),
+                progressive: false,
                 after: after.map(|cursor| wire::StorageCursor {
                     bytes: cursor.bytes,
                     name: cursor.name,
@@ -137,10 +138,25 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
 }
 
 fn storage_response(limit: u32, page: wire::StoragePage) -> Result<Value, Problem> {
+    storage_error(page.error())?;
+    let rows: Vec<_> = page
+        .rows
+        .into_iter()
+        .take(limit as usize)
+        .filter(|entry| valid_storage_name(&entry.name))
+        .map(|entry| json!({"name":entry.name,"bytes":entry.bytes,"directory":entry.directory}))
+        .collect();
+    let next = page
+        .next
+        .filter(|cursor| valid_storage_name(&cursor.name))
+        .map(|cursor| json!({"bytes":cursor.bytes,"name":cursor.name}));
+    Ok(json!({"partial":page.partial,"rows":rows,"next":next}))
+}
+
+fn storage_error(error: wire::StorageReadError) -> Result<(), Problem> {
     use http::StatusCode;
     use wire::StorageReadError;
-
-    match page.error() {
+    match error {
         StorageReadError::Unspecified => {}
         StorageReadError::DirectoryUnavailable => {
             return Err(Problem(
@@ -165,16 +181,53 @@ fn storage_response(limit: u32, page: wire::StoragePage) -> Result<Value, Proble
             ));
         }
     }
-    let rows: Vec<_> = page
-        .rows
-        .into_iter()
-        .take(limit as usize)
-        .filter(|entry| valid_storage_name(&entry.name))
-        .map(|entry| json!({"name":entry.name,"bytes":entry.bytes,"directory":entry.directory}))
-        .collect();
-    let next = page
-        .next
-        .filter(|cursor| valid_storage_name(&cursor.name))
-        .map(|cursor| json!({"bytes":cursor.bytes,"name":cursor.name}));
-    Ok(json!({"partial":page.partial,"rows":rows,"next":next}))
+    Ok(())
+}
+
+/// Streams bounded listing and size batches for a fresh directory read.
+pub async fn stream_storage(
+    gateway: &Gateway,
+    agent: Uuid,
+    mount: String,
+    directory: String,
+    id: Uuid,
+    sender: tokio::sync::mpsc::Sender<Value>,
+) -> Result<Value, Problem> {
+    let request = wire::ReadStorageDirectory {
+        mount,
+        directory,
+        limit: STORAGE_PAGE_LIMIT,
+        progressive: true,
+        ..Default::default()
+    };
+    if !valid_storage_request(&request) {
+        return Err(Problem(
+            http::StatusCode::BAD_REQUEST,
+            "invalid_storage_query",
+            "Invalid storage path or page.",
+        ));
+    }
+    let (mut pages, _read) = gateway.open_storage(agent, request)?;
+    let mut partial = false;
+    loop {
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(STORAGE_READ_SECONDS + 5),
+            pages.recv(),
+        )
+        .await
+        .map_err(|_| Problem::UNAVAILABLE)?
+        .ok_or(Problem::UNAVAILABLE)?;
+        storage_error(page.error())?;
+        partial |= page.partial;
+        let rows: Vec<_> = page.rows.into_iter().filter(|entry| valid_storage_name(&entry.name))
+            .map(|entry| json!({"name":entry.name,"bytes":(!page.listing || !entry.directory).then_some(entry.bytes),"directory":entry.directory}))
+            .collect();
+        sender
+            .send(json!({"type":"storage.chunk","id":id,"data":{"rows":rows,"partial":partial}}))
+            .await
+            .map_err(|_| Problem::UNAVAILABLE)?;
+        if page.done {
+            return Ok(json!({"partial":partial}));
+        }
+    }
 }

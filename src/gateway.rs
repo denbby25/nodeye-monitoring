@@ -124,6 +124,8 @@ struct Link {
     process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
     activity_history: bool,
     storage_directory: bool,
+    progressive_storage: bool,
+    storage_request: Option<(Uuid, mpsc::Sender<wire::StoragePage>)>,
     activity_request: Option<(Uuid, oneshot::Sender<wire::ActivityHistory>)>,
     active_prune: Option<(Uuid, oneshot::Sender<wire::DockerPruneResult>)>,
     samples: VecDeque<Arc<Value>>,
@@ -255,10 +257,14 @@ impl Gateway {
                 storage_directory: hello
                     .capabilities
                     .contains(&(wire::Capability::StorageDirectory as i32)),
+                progressive_storage: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ProgressiveStorage as i32)),
                 activity_history: hello
                     .capabilities
                     .contains(&(wire::Capability::ActivityHistory as i32)),
                 activity_request: None,
+                storage_request: None,
                 active_prune: None,
                 samples: VecDeque::new(),
                 inventory: None,
