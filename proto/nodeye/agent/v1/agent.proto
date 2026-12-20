@@ -96,6 +96,7 @@ enum Capability {
   reserved "CAPABILITY_STORAGE_SCAN", "CAPABILITY_STORAGE_REFRESH";
   CAPABILITY_STORAGE_DIRECTORY = 23;
   CAPABILITY_VULNERABILITY_SCAN = 24;
+  CAPABILITY_CONTAINER_RECREATE_LOCAL = 25;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -613,6 +614,8 @@ enum ContainerAction {
   CONTAINER_ACTION_PULL_AND_RECREATE_RUNNING = 5;
   CONTAINER_ACTION_PULL_AND_RECREATE_STOPPED = 6;
   CONTAINER_ACTION_REMOVE = 7;
+  // Recreate using the configured image already present on the Docker host.
+  CONTAINER_ACTION_RECREATE_LOCAL = 8;
 }
 
 message WatchContainerOperation {

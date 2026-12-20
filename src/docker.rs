@@ -49,6 +49,7 @@ pub enum Action {
     Stop,
     Restart,
     Recreate,
+    RecreateLocal,
     Remove,
     #[serde(skip)]
     PullImage(String),
@@ -61,6 +62,7 @@ impl Action {
             Self::Stop => ("stop", ContainerAction::Stop),
             Self::Restart => ("restart", ContainerAction::Restart),
             Self::Recreate => ("recreate", ContainerAction::PullAndRecreateRunning),
+            Self::RecreateLocal => ("recreate", ContainerAction::RecreateLocal),
             Self::PullImage(_) => ("pull_image", ContainerAction::PullImage),
             Self::Remove => ("remove", ContainerAction::Remove),
         }

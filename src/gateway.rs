@@ -104,6 +104,7 @@ struct Link {
     traffic: Arc<GrpcTraffic>,
     controls: bool,
     recreate: bool,
+    recreate_local: bool,
     remove_containers: bool,
     history: bool,
     history_series: bool,
@@ -199,6 +200,9 @@ impl Gateway {
                 recreate: hello
                     .capabilities
                     .contains(&(wire::Capability::ContainerRecreate as i32)),
+                recreate_local: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ContainerRecreateLocal as i32)),
                 remove_containers: hello
                     .capabilities
                     .contains(&(wire::Capability::ContainerRemove as i32)),
@@ -434,6 +438,14 @@ impl Gateway {
             .expect("agent registry")
             .get(&id)
             .is_some_and(|link| link.recreate && link.controls)
+    }
+
+    pub fn recreate_local(&self, id: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&id)
+            .is_some_and(|link| link.recreate && link.controls && link.recreate_local)
     }
 
     pub fn remove_containers(&self, id: Uuid) -> bool {
@@ -795,13 +807,21 @@ impl Gateway {
 
     pub fn send(&self, id: Uuid, payload: ServerPayload) -> Result<(), Problem> {
         self.require_live_owner()?;
-        self.agents
-            .lock()
-            .expect("agent registry")
+        let agents = self.agents.lock().expect("agent registry");
+        let link = agents
             .get(&id)
             .filter(|link| !self.latest_only || !*link.cancelled.borrow())
-            .ok_or(Problem::OFFLINE)?
-            .commands
+            .ok_or(Problem::OFFLINE)?;
+        if matches!(&payload, ServerPayload::Execute(command) if command.action() == wire::ContainerAction::RecreateLocal)
+            && !(link.controls && link.recreate && link.recreate_local)
+        {
+            return Err(Problem(
+                StatusCode::CONFLICT,
+                "agent_upgrade_required",
+                "Update the agent to recreate a container without pulling its image.",
+            ));
+        }
+        link.commands
             .try_send(Ok(ServerFrame {
                 payload: Some(payload),
             }))
@@ -1016,6 +1036,64 @@ impl Gateway {
             && let Some((_, sender)) = link.process_request.take()
         {
             let _ = sender.send(page);
+        }
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn cached_recreation_requires_the_new_agent_capability() {
+        let gateway = Gateway::default();
+        for supported in [false, true] {
+            let agent = Uuid::new_v4();
+            let (commands, mut requests) = mpsc::channel(2);
+            let (cancelled, _receiver) = watch::channel(false);
+            let mut capabilities = vec![
+                wire::Capability::ContainerLifecycle.into(),
+                wire::Capability::ContainerRecreate.into(),
+            ];
+            if supported {
+                capabilities.push(wire::Capability::ContainerRecreateLocal.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancelled,
+                    Arc::default(),
+                )
+                .unwrap();
+            let command = |action: wire::ContainerAction| {
+                ServerPayload::Execute(wire::ExecuteContainerOperation {
+                    action: action.into(),
+                    ..Default::default()
+                })
+            };
+            assert!(gateway.recreate(agent));
+            assert_eq!(gateway.recreate_local(agent), supported);
+            assert!(
+                gateway
+                    .send(
+                        agent,
+                        command(wire::ContainerAction::PullAndRecreateRunning)
+                    )
+                    .is_ok()
+            );
+            assert!(requests.try_recv().is_ok());
+            assert_eq!(
+                gateway
+                    .send(agent, command(wire::ContainerAction::RecreateLocal))
+                    .is_ok(),
+                supported
+            );
+            assert_eq!(requests.try_recv().is_ok(), supported);
         }
     }
 }
