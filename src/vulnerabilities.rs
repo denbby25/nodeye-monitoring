@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 
 pub const LEGACY_MAX_REPORT: usize = 8 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 128 * 1024;
-pub const SCAN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// A completed regular scan is due again at the next local midnight.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// A regular scan is due again at the next local midnight.
 pub const DAILY_SCAN: i64 = -1;
-pub const RETRY_INTERVAL: i64 = 30 * 60;
-pub const SCAN_LEASE: i64 = 16 * 60;
+pub const RETRY_INTERVAL: i64 = 60 * 60;
+pub const MAX_RETRIES: i32 = 3;
+pub const SCAN_LEASE: i64 = 31 * 60;
 pub const PAGE_SIZE: usize = 30;
 
 pub fn visible_scan_error(message: &str) -> bool {
