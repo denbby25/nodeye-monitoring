@@ -23,6 +23,19 @@ pub fn visible_scan_error(message: &str) -> bool {
     )
 }
 
+/// Combine scan errors for the requested scope, showing repeated failures once.
+pub fn scan_errors<'a>(messages: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut seen = HashSet::new();
+    let error = messages
+        .into_iter()
+        .map(str::trim)
+        .filter(|message| !message.is_empty() && visible_scan_error(message))
+        .filter(|message| seen.insert(*message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!error.is_empty()).then_some(error)
+}
+
 /// Start of the current day in the configured time zone, as a UTC instant.
 /// A skipped midnight moves to the first valid instant of the day.
 pub fn local_midnight(now: DateTime<Utc>, zone: &str) -> i64 {
@@ -231,13 +244,11 @@ impl Report {
                 section.targets.iter().map(move |target| (scope, target))
             })
         };
-        let error = sections
-            .iter()
-            .filter_map(|(_, section)| section.error.as_deref())
-            .filter(|message| visible_scan_error(message))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let error = (!error.is_empty()).then_some(error);
+        let error = scan_errors(
+            sections
+                .iter()
+                .filter_map(|(_, section)| section.error.as_deref()),
+        );
         let (rows, target, findings, count) = if let Some(key) = key {
             let matched = targets().find(|(_, target)| target.key == key);
             let target = matched.map(|(scope, target)| target.summary(scope));
@@ -258,6 +269,7 @@ impl Report {
                 .collect::<String>()
                 .to_lowercase();
             let mut matching = targets()
+                .filter(|(_, target)| !target.findings.is_empty() || target.error.is_some())
                 .filter(|(_, target)| {
                     search.is_empty()
                         || target.name.to_lowercase().contains(&search)
@@ -339,6 +351,54 @@ mod tests {
         assert_eq!(
             report.page(Scope::Docker, 1, None, None)["total"],
             PAGE_SIZE
+        );
+    }
+
+    #[test]
+    fn clean_targets_are_excluded_and_failed_targets_keep_their_errors() {
+        let empty = |key: &str, error: Option<&str>| Target {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            version: String::new(),
+            container: None,
+            error: error.map(str::to_owned),
+            findings: Vec::new(),
+        };
+        let mut affected = empty("affected", None);
+        affected.findings.push(Finding {
+            severity: Severity::High,
+            id: "CVE-example".into(),
+            package: "package".into(),
+            installed: "1".into(),
+            fixed: "2".into(),
+        });
+        let report = Report {
+            docker: Section {
+                targets: vec![
+                    empty("clean", None),
+                    empty("failed", Some("Trivy timed out.")),
+                    empty("also-failed", Some("Trivy timed out.")),
+                    affected,
+                ],
+                error: None,
+            },
+            ..Report::default()
+        };
+        let page = report.page(Scope::All, 1, None, None);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["rows"][0]["key"], "affected");
+        assert_eq!(page["rows"][1]["key"], "also-failed");
+        assert_eq!(page["rows"][1]["error"], "Trivy timed out.");
+        assert_eq!(page["rows"][2]["key"], "failed");
+        assert_eq!(page["critical_total"], 0);
+        assert_eq!(page["error"], Value::Null);
+        assert_eq!(
+            report.page(Scope::Docker, 1, None, Some("clean"))["total"],
+            0
+        );
+        assert_eq!(
+            report.page(Scope::Host, 1, None, None)["error"],
+            Value::Null
         );
     }
 
