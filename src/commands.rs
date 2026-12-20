@@ -48,6 +48,15 @@ pub enum Command {
         mark_seen: bool,
         include_servers: Option<bool>,
     },
+    DockerCredentials,
+    SaveDockerCredential {
+        credential: crate::registry_credentials::CredentialInput,
+        #[serde(default)]
+        replace: bool,
+    },
+    RemoveDockerCredential {
+        registry: String,
+    },
     SaveDockerFavorite {
         agent: Uuid,
         favorite: bool,
@@ -176,6 +185,9 @@ impl Command {
             Self::Subscribe { .. } => "subscribe",
             Self::WidgetSnapshot => "widget_snapshot",
             Self::AlertNotifications { .. } => "alert_notifications",
+            Self::DockerCredentials => "docker_credentials",
+            Self::SaveDockerCredential { .. } => "save_docker_credential",
+            Self::RemoveDockerCredential { .. } => "remove_docker_credential",
             Self::SaveDockerFavorite { .. } => "save_docker_favorite",
             Self::ChartHistory(_) => "chart_history",
             Self::ActivityHistory { .. } => "activity_history",

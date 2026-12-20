@@ -97,6 +97,7 @@ enum Capability {
   CAPABILITY_STORAGE_DIRECTORY = 23;
   CAPABILITY_VULNERABILITY_SCAN = 24;
   CAPABILITY_CONTAINER_RECREATE_LOCAL = 25;
+  CAPABILITY_REGISTRY_CREDENTIALS = 26;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -591,6 +592,13 @@ enum ContainerHealth {
   CONTAINER_HEALTH_UNHEALTHY = 4;
 }
 
+// A transient credential for the exact registry used by the command.
+message RegistryCredential {
+  string registry = 1;
+  string username = 2;
+  string password = 3;
+}
+
 message ExecuteContainerOperation {
   // Durable idempotency key. Reject reuse with a different request.
   string operation_id = 1;
@@ -601,6 +609,7 @@ message ExecuteContainerOperation {
   // For a standalone pull. Recreate actions use the target's configured image.
   optional string image_reference = 5;
   bool automatic = 6;
+  RegistryCredential registry_credential = 7;
 }
 
 enum ContainerAction {
@@ -695,6 +704,7 @@ message CheckImageUpdate {
   string request_id = 1;
   string expected_docker_id = 2;
   google.protobuf.Timestamp deadline = 3;
+  RegistryCredential registry_credential = 4;
 }
 
 message ImageCheckResult {

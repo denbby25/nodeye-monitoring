@@ -105,6 +105,7 @@ struct Link {
     controls: bool,
     recreate: bool,
     recreate_local: bool,
+    registry_credentials: bool,
     remove_containers: bool,
     history: bool,
     history_series: bool,
@@ -203,6 +204,9 @@ impl Gateway {
                 recreate_local: hello
                     .capabilities
                     .contains(&(wire::Capability::ContainerRecreateLocal as i32)),
+                registry_credentials: hello
+                    .capabilities
+                    .contains(&(wire::Capability::RegistryCredentials as i32)),
                 remove_containers: hello
                     .capabilities
                     .contains(&(wire::Capability::ContainerRemove as i32)),
@@ -468,6 +472,7 @@ impl Gateway {
         &self,
         agent: Uuid,
         docker_id: &str,
+        registry_credential: Option<wire::RegistryCredential>,
     ) -> Option<wire::ImageCheckResult> {
         if !self.can_check_images(agent) {
             return None;
@@ -481,6 +486,7 @@ impl Gateway {
         let request = ServerPayload::CheckImage(wire::CheckImageUpdate {
             request_id: id.to_string(),
             expected_docker_id: docker_id.to_owned(),
+            registry_credential,
             deadline: Some(Timestamp::from(
                 std::time::SystemTime::now() + Duration::from_secs(15),
             )),
@@ -812,6 +818,18 @@ impl Gateway {
             .get(&id)
             .filter(|link| !self.latest_only || !*link.cancelled.borrow())
             .ok_or(Problem::OFFLINE)?;
+        let uses_registry_credential = match &payload {
+            ServerPayload::Execute(command) => command.registry_credential.is_some(),
+            ServerPayload::CheckImage(command) => command.registry_credential.is_some(),
+            _ => false,
+        };
+        if uses_registry_credential && !link.registry_credentials {
+            return Err(Problem(
+                StatusCode::CONFLICT,
+                "registry_credentials_unavailable",
+                "Update the agent and connect it using HTTPS to use saved Docker credentials.",
+            ));
+        }
         if matches!(&payload, ServerPayload::Execute(command) if command.action() == wire::ContainerAction::RecreateLocal)
             && !(link.controls && link.recreate && link.recreate_local)
         {
@@ -1043,6 +1061,44 @@ impl Gateway {
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;
+
+    #[test]
+    fn registry_credentials_are_sent_only_to_supported_agents() {
+        let gateway = Gateway::default();
+        for supported in [false, true] {
+            let agent = Uuid::new_v4();
+            let (commands, mut requests) = mpsc::channel(2);
+            let (cancelled, _receiver) = watch::channel(false);
+            let capabilities = if supported {
+                vec![wire::Capability::RegistryCredentials.into()]
+            } else {
+                vec![]
+            };
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancelled,
+                    Arc::default(),
+                )
+                .unwrap();
+            let command = ServerPayload::Execute(wire::ExecuteContainerOperation {
+                registry_credential: Some(wire::RegistryCredential {
+                    registry: "registry.example".into(),
+                    username: "user".into(),
+                    password: "private-token".into(),
+                }),
+                ..Default::default()
+            });
+            assert!(!format!("{command:?}").contains("private-token"));
+            assert_eq!(gateway.send(agent, command).is_ok(), supported);
+            assert_eq!(requests.try_recv().is_ok(), supported);
+        }
+    }
 
     #[test]
     fn cached_recreation_requires_the_new_agent_capability() {

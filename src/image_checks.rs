@@ -73,6 +73,7 @@ impl Checks {
         &self,
         gateway: &Gateway,
         candidate: &Candidate,
+        credential: Option<crate::protocol::RegistryCredential>,
     ) -> Option<CheckedImage<'_>> {
         let agent = candidate.agent;
         if !gateway.can_check_images(agent) || !checkable_reference(&candidate.reference) {
@@ -94,7 +95,9 @@ impl Checks {
         let mut next = reference.lock_owned().await;
         time::sleep_until(*next).await;
         let permit = self.slots.acquire().await.expect("image check slots");
-        let checked = gateway.check_image(agent, &candidate.docker_id).await;
+        let checked = gateway
+            .check_image(agent, &candidate.docker_id, credential)
+            .await;
         *next = Instant::now() + REQUEST_SPACING;
         let result = checked.filter(|result| {
             result.image_reference == candidate.reference
