@@ -153,6 +153,8 @@ pub struct Finding {
     pub package: String,
     pub installed: String,
     pub fixed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -322,6 +324,7 @@ mod tests {
                 package: String::new(),
                 installed: String::new(),
                 fixed: String::new(),
+                title: None,
             }],
         };
         let report = Report {
@@ -371,6 +374,7 @@ mod tests {
             package: "package".into(),
             installed: "1".into(),
             fixed: "2".into(),
+            title: Some("Example vulnerability".into()),
         });
         let report = Report {
             docker: Section {
@@ -392,6 +396,8 @@ mod tests {
         assert_eq!(page["rows"][2]["key"], "failed");
         assert_eq!(page["critical_total"], 0);
         assert_eq!(page["error"], Value::Null);
+        let detail = report.page(Scope::Docker, 1, Some("affected"), None);
+        assert_eq!(detail["findings"][0]["title"], "Example vulnerability");
         assert_eq!(
             report.page(Scope::Docker, 1, None, Some("clean"))["total"],
             0
@@ -421,6 +427,7 @@ mod tests {
                     package: key.to_owned(),
                     installed: String::new(),
                     fixed: String::new(),
+                    title: None,
                 })
                 .collect(),
         };
