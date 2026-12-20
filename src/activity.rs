@@ -278,6 +278,34 @@ pub async fn stream_storage(
     id: Uuid,
     sender: tokio::sync::mpsc::Sender<Value>,
 ) -> Result<StorageScan, Problem> {
+    stream_storage_read(gateway, agent, mount, directory, id, sender, true).await
+}
+
+/// Streams a fresh directory read without retaining its rows for caching.
+pub async fn stream_storage_uncached(
+    gateway: &Gateway,
+    agent: Uuid,
+    mount: String,
+    directory: String,
+    id: Uuid,
+    sender: tokio::sync::mpsc::Sender<Value>,
+) -> Result<bool, Problem> {
+    Ok(
+        stream_storage_read(gateway, agent, mount, directory, id, sender, false)
+            .await?
+            .partial,
+    )
+}
+
+async fn stream_storage_read(
+    gateway: &Gateway,
+    agent: Uuid,
+    mount: String,
+    directory: String,
+    id: Uuid,
+    sender: tokio::sync::mpsc::Sender<Value>,
+    collect_snapshot: bool,
+) -> Result<StorageScan, Problem> {
     validate_storage_path(&mount, &directory)?;
     let request = wire::ReadStorageDirectory {
         mount,
@@ -288,7 +316,7 @@ pub async fn stream_storage(
     };
     let (mut pages, _read) = gateway.open_storage(agent, request)?;
     let mut partial = false;
-    let mut collected = Some(BTreeMap::new());
+    let mut collected = collect_snapshot.then(BTreeMap::new);
     loop {
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(STORAGE_READ_SECONDS + 5),

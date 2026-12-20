@@ -364,6 +364,11 @@ mod tests {
 
     #[tokio::test]
     async fn streams_listing_and_measurement_before_final_reply() {
+        verify_storage_stream(true).await;
+        verify_storage_stream(false).await;
+    }
+
+    async fn verify_storage_stream(cached: bool) {
         let gateway = Gateway::default();
         let agent = Uuid::new_v4();
         let (commands, mut received) = mpsc::channel(4);
@@ -382,8 +387,24 @@ mod tests {
             .unwrap();
         let (sender, mut chunks) = mpsc::channel(1);
         let id = Uuid::new_v4();
-        let read =
-            crate::activity::stream_storage(&gateway, agent, "/".into(), "".into(), id, sender);
+        let read = async {
+            if cached {
+                crate::activity::stream_storage(&gateway, agent, "/".into(), "".into(), id, sender)
+                    .await
+                    .map(|scan| (scan.partial, scan.snapshot))
+            } else {
+                crate::activity::stream_storage_uncached(
+                    &gateway,
+                    agent,
+                    "/".into(),
+                    "".into(),
+                    id,
+                    sender,
+                )
+                .await
+                .map(|partial| (partial, None))
+            }
+        };
         let peer = async {
             let frame = received.recv().await.unwrap().unwrap();
             let Some(ServerPayload::ReadActivityHistory(request)) = frame.payload else {
@@ -428,17 +449,19 @@ mod tests {
             }
         };
         let (result, ()) = tokio::join!(read, peer);
-        let result = result.unwrap();
-        assert!(!result.partial);
-        let snapshot = result.snapshot.unwrap();
-        let (cached_sender, mut cached_chunks) = mpsc::channel(2);
-        let cached_id = Uuid::new_v4();
-        snapshot.replay(cached_id, &cached_sender).await.unwrap();
-        let listing = cached_chunks.recv().await.unwrap();
-        let measurement = cached_chunks.recv().await.unwrap();
-        assert_eq!(listing["id"], cached_id.to_string());
-        assert!(listing["data"]["rows"][0]["bytes"].is_null());
-        assert_eq!(measurement["data"]["rows"][0]["bytes"], 4096);
+        let (partial, snapshot) = result.unwrap();
+        assert!(!partial);
+        assert_eq!(snapshot.is_some(), cached);
+        if let Some(snapshot) = snapshot {
+            let (cached_sender, mut cached_chunks) = mpsc::channel(2);
+            let cached_id = Uuid::new_v4();
+            snapshot.replay(cached_id, &cached_sender).await.unwrap();
+            let listing = cached_chunks.recv().await.unwrap();
+            let measurement = cached_chunks.recv().await.unwrap();
+            assert_eq!(listing["id"], cached_id.to_string());
+            assert!(listing["data"]["rows"][0]["bytes"].is_null());
+            assert_eq!(measurement["data"]["rows"][0]["bytes"], 4096);
+        }
         assert!(matches!(
             received.recv().await.unwrap().unwrap().payload,
             Some(ServerPayload::CancelStorageRead(_))
