@@ -1,5 +1,11 @@
 use super::*;
 
+const STORAGE_UPGRADE_REQUIRED: Problem = Problem(
+    StatusCode::CONFLICT,
+    "agent_upgrade_required",
+    "Update the agent to browse storage.",
+);
+
 const HISTORY_FAILED: Problem = Problem(
     StatusCode::SERVICE_UNAVAILABLE,
     "activity_history_unavailable",
@@ -123,6 +129,43 @@ impl Gateway {
         }
     }
 
+    /// Only bounded replies for an active, server-requested storage stream
+    /// qualify for the requested-response frame budget exemption.
+    pub fn requested_storage(&self, agent: Uuid, response: &wire::ActivityHistory) -> bool {
+        let Ok(id) = Uuid::parse_str(&response.request_id) else {
+            return false;
+        };
+        if !matches!(
+            &response.result,
+            Some(wire::activity_history::Result::StorageDirectory(page))
+                if page.rows.len() <= crate::activity::STORAGE_PAGE_LIMIT as usize
+        ) {
+            return false;
+        }
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| {
+                link.storage_request
+                    .as_ref()
+                    .is_some_and(|(request, sender)| *request == id && !sender.is_closed())
+            })
+    }
+
+    /// Preserve the live-agent and capability checks when serving a cached directory.
+    pub fn require_storage_agent(&self, agent: Uuid) -> Result<(), Problem> {
+        let agents = self.agents.lock().expect("agent registry");
+        let link = agents
+            .get(&agent)
+            .filter(|link| !*link.cancelled.borrow())
+            .ok_or(Problem::OFFLINE)?;
+        if !link.progressive_storage {
+            return Err(STORAGE_UPGRADE_REQUIRED);
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_storage(
         &self,
         agent: Uuid,
@@ -136,11 +179,7 @@ impl Gateway {
             .filter(|link| !*link.cancelled.borrow())
             .ok_or(Problem::OFFLINE)?;
         if !link.progressive_storage {
-            return Err(Problem(
-                StatusCode::CONFLICT,
-                "agent_upgrade_required",
-                "Update the agent to browse storage.",
-            ));
+            return Err(STORAGE_UPGRADE_REQUIRED);
         }
         if link.storage_request.is_some()
             || link
@@ -237,6 +276,93 @@ mod tests {
         ));
     }
     #[tokio::test]
+    async fn large_requested_storage_bursts_preserve_the_frame_budget() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut received) = mpsc::channel(4);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![wire::Capability::ProgressiveStorage.into()],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+        let (mut pages, read) = gateway
+            .open_storage(
+                agent,
+                wire::ReadStorageDirectory {
+                    mount: "/".into(),
+                    limit: 100,
+                    progressive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let Some(ServerPayload::ReadActivityHistory(request)) =
+            received.recv().await.unwrap().unwrap().payload
+        else {
+            panic!("expected storage request");
+        };
+        let mut budget = crate::session::FrameBudget::default();
+        for index in 0..2_000 {
+            let response = wire::ActivityHistory {
+                request_id: request.request_id.clone(),
+                result: Some(wire::activity_history::Result::StorageDirectory(
+                    wire::StoragePage {
+                        rows: vec![wire::StorageEntry {
+                            name: format!("folder-{index}"),
+                            bytes: index,
+                            directory: true,
+                        }],
+                        ..Default::default()
+                    },
+                )),
+            };
+            // Older progressive agents emit one measured folder per frame.
+            assert!(gateway.requested_storage(agent, &response));
+            budget
+                .receive(gateway.requested_storage(agent, &response))
+                .unwrap();
+            gateway.finish_activity(agent, response).await;
+            assert_eq!(pages.recv().await.unwrap().rows[0].bytes, index);
+        }
+        // The unrelated request ID must still be charged against the ordinary budget.
+        let unsolicited = wire::ActivityHistory {
+            request_id: Uuid::new_v4().to_string(),
+            result: Some(wire::activity_history::Result::StorageDirectory(
+                wire::StoragePage::default(),
+            )),
+        };
+        assert!(!gateway.requested_storage(agent, &unsolicited));
+        for _ in 0..300 {
+            budget
+                .receive(gateway.requested_storage(agent, &unsolicited))
+                .unwrap();
+        }
+        assert_eq!(
+            budget
+                .receive(gateway.requested_storage(agent, &unsolicited))
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted,
+        );
+        drop(read);
+        assert!(!gateway.requested_storage(
+            agent,
+            &wire::ActivityHistory {
+                request_id: request.request_id,
+                result: unsolicited.result,
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn streams_listing_and_measurement_before_final_reply() {
         let gateway = Gateway::default();
         let agent = Uuid::new_v4();
@@ -302,7 +428,17 @@ mod tests {
             }
         };
         let (result, ()) = tokio::join!(read, peer);
-        assert_eq!(result.unwrap()["partial"], false);
+        let result = result.unwrap();
+        assert!(!result.partial);
+        let snapshot = result.snapshot.unwrap();
+        let (cached_sender, mut cached_chunks) = mpsc::channel(2);
+        let cached_id = Uuid::new_v4();
+        snapshot.replay(cached_id, &cached_sender).await.unwrap();
+        let listing = cached_chunks.recv().await.unwrap();
+        let measurement = cached_chunks.recv().await.unwrap();
+        assert_eq!(listing["id"], cached_id.to_string());
+        assert!(listing["data"]["rows"][0]["bytes"].is_null());
+        assert_eq!(measurement["data"]["rows"][0]["bytes"], 4096);
         assert!(matches!(
             received.recv().await.unwrap().unwrap().payload,
             Some(ServerPayload::CancelStorageRead(_))

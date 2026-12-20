@@ -39,12 +39,12 @@ impl Default for FrameBudget {
 impl FrameBudget {
     const PER_SECOND: usize = 300;
 
-    pub fn receive(&mut self, requested_history: bool) -> Result<(), Status> {
+    pub fn receive(&mut self, requested_stream: bool) -> Result<(), Status> {
         if self.window.elapsed() >= Duration::from_secs(1) {
             self.window = Instant::now();
             self.remaining = Self::PER_SECOND;
         }
-        if !requested_history {
+        if !requested_stream {
             self.remaining = self
                 .remaining
                 .checked_sub(1)

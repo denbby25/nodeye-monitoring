@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -13,17 +15,34 @@ use crate::{
 
 pub const STORAGE_PAGE_LIMIT: u32 = 100;
 pub const STORAGE_READ_SECONDS: u64 = 50;
+pub const STORAGE_CACHE_SECONDS: u64 = 5 * 60;
 
 fn valid_storage_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && name.len() <= 255 && !name.contains(['/', '\0'])
 }
 
+fn valid_storage_path(mount: &str, directory: &str) -> bool {
+    !mount.is_empty()
+        && mount.len() <= 4096
+        && !mount.contains('\0')
+        && directory.len() <= 4096
+        && (directory.is_empty() || directory.split('/').all(valid_storage_name))
+}
+
+pub fn validate_storage_path(mount: &str, directory: &str) -> Result<(), Problem> {
+    if valid_storage_path(mount, directory) {
+        Ok(())
+    } else {
+        Err(Problem(
+            http::StatusCode::BAD_REQUEST,
+            "invalid_storage_query",
+            "Invalid storage path or page.",
+        ))
+    }
+}
+
 pub fn valid_storage_request(request: &wire::ReadStorageDirectory) -> bool {
-    !request.mount.is_empty()
-        && request.mount.len() <= 4096
-        && !request.mount.contains('\0')
-        && request.directory.len() <= 4096
-        && (request.directory.is_empty() || request.directory.split('/').all(valid_storage_name))
+    valid_storage_path(&request.mount, &request.directory)
         && (1..=STORAGE_PAGE_LIMIT).contains(&request.limit)
         && request
             .after
@@ -184,7 +203,73 @@ fn storage_error(error: wire::StorageReadError) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Streams bounded listing and size batches for a fresh directory read.
+#[derive(Clone, Deserialize, Serialize)]
+struct StorageRow {
+    name: String,
+    bytes: Option<u64>,
+    directory: bool,
+}
+
+/// A completed directory listing with all its measured folder sizes.
+#[derive(Deserialize, Serialize)]
+pub struct StorageSnapshot {
+    rows: Vec<StorageRow>,
+}
+
+impl StorageSnapshot {
+    /// Replays the listing before the measured sizes in bounded batches.
+    pub async fn replay(
+        &self,
+        id: Uuid,
+        sender: &tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), Problem> {
+        let limit = STORAGE_PAGE_LIMIT as usize;
+        for batch in self.rows.chunks(limit) {
+            let listing = batch
+                .iter()
+                .map(|row| StorageRow {
+                    name: row.name.clone(),
+                    bytes: if row.directory { None } else { row.bytes },
+                    directory: row.directory,
+                })
+                .collect::<Vec<_>>();
+            send_storage_chunk(sender, id, &listing, false).await?;
+        }
+        let mut measured = Vec::with_capacity(limit);
+        for row in self.rows.iter().filter(|row| row.directory) {
+            measured.push(row.clone());
+            if measured.len() == limit {
+                send_storage_chunk(sender, id, &measured, false).await?;
+                measured.clear();
+            }
+        }
+        if !measured.is_empty() {
+            send_storage_chunk(sender, id, &measured, false).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct StorageScan {
+    pub partial: bool,
+    /// Only successful, fully measured listings can be cached.
+    pub snapshot: Option<StorageSnapshot>,
+}
+
+async fn send_storage_chunk(
+    sender: &tokio::sync::mpsc::Sender<Value>,
+    id: Uuid,
+    rows: &[StorageRow],
+    partial: bool,
+) -> Result<(), Problem> {
+    sender
+        .send(json!({"type":"storage.chunk","id":id,"data":{"rows":rows,"partial":partial}}))
+        .await
+        .map_err(|_| Problem::UNAVAILABLE)
+}
+
+/// Streams bounded listing and size batches for a fresh directory read and
+/// retains the final complete rows for the backend's short-lived cache.
 pub async fn stream_storage(
     gateway: &Gateway,
     agent: Uuid,
@@ -192,7 +277,8 @@ pub async fn stream_storage(
     directory: String,
     id: Uuid,
     sender: tokio::sync::mpsc::Sender<Value>,
-) -> Result<Value, Problem> {
+) -> Result<StorageScan, Problem> {
+    validate_storage_path(&mount, &directory)?;
     let request = wire::ReadStorageDirectory {
         mount,
         directory,
@@ -200,15 +286,9 @@ pub async fn stream_storage(
         progressive: true,
         ..Default::default()
     };
-    if !valid_storage_request(&request) {
-        return Err(Problem(
-            http::StatusCode::BAD_REQUEST,
-            "invalid_storage_query",
-            "Invalid storage path or page.",
-        ));
-    }
     let (mut pages, _read) = gateway.open_storage(agent, request)?;
     let mut partial = false;
+    let mut collected = Some(BTreeMap::new());
     loop {
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(STORAGE_READ_SECONDS + 5),
@@ -219,15 +299,33 @@ pub async fn stream_storage(
         .ok_or(Problem::UNAVAILABLE)?;
         storage_error(page.error())?;
         partial |= page.partial;
-        let rows: Vec<_> = page.rows.into_iter().filter(|entry| valid_storage_name(&entry.name))
-            .map(|entry| json!({"name":entry.name,"bytes":(!page.listing || !entry.directory).then_some(entry.bytes),"directory":entry.directory}))
+        let rows: Vec<_> = page
+            .rows
+            .into_iter()
+            .filter(|entry| valid_storage_name(&entry.name))
+            .map(|entry| StorageRow {
+                name: entry.name,
+                bytes: (!page.listing || !entry.directory).then_some(entry.bytes),
+                directory: entry.directory,
+            })
             .collect();
-        sender
-            .send(json!({"type":"storage.chunk","id":id,"data":{"rows":rows,"partial":partial}}))
-            .await
-            .map_err(|_| Problem::UNAVAILABLE)?;
+        if partial {
+            collected = None;
+        }
+        if let Some(collected) = &mut collected {
+            for row in &rows {
+                collected.insert(row.name.clone(), row.clone());
+            }
+        }
+        send_storage_chunk(&sender, id, &rows, partial).await?;
         if page.done {
-            return Ok(json!({"partial":partial}));
+            let snapshot = collected.and_then(|rows| {
+                let rows = rows.into_values().collect::<Vec<_>>();
+                rows.iter()
+                    .all(|row| row.bytes.is_some())
+                    .then_some(StorageSnapshot { rows })
+            });
+            return Ok(StorageScan { partial, snapshot });
         }
     }
 }
