@@ -197,6 +197,7 @@ message ServerEvents {
   optional bool keys_enabled = 9;
   optional bool empty_passwords_disabled = 10;
   bool collecting = 11;
+  map<string, bool> ssh_hardening = 12;
 }
 
 // Reads an agent-reported mount. The directory is relative to that mount.

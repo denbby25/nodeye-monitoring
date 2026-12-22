@@ -193,7 +193,8 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                     "last_login_ip":(!page.last_login_ip.is_empty()).then_some(page.last_login_ip),
                     "retention_days":page.retention_days,"passwords_disabled":page.passwords_disabled,
                     "root_disabled":page.root_disabled,"keys_enabled":page.keys_enabled,
-                    "empty_passwords_disabled":page.empty_passwords_disabled}
+                    "empty_passwords_disabled":page.empty_passwords_disabled,
+                    "ssh_hardening":page.ssh_hardening}
             }))
         }
         (Read::DockerEvents(_), Reply::DockerEvents(events)) => Ok(json!({

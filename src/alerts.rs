@@ -186,11 +186,9 @@ pub fn login_alert<'a>(
         .parse::<std::net::IpAddr>()
         .map(|ip| format!(" from {ip}"))
         .unwrap_or_default();
-    let time = DateTime::from_timestamp_millis(notice.observed_at_millis)?
-        .format("%Y-%m-%d %H:%M UTC")
-        .to_string();
+    DateTime::from_timestamp_millis(notice.observed_at_millis)?;
     Some((
-        format!("{} logged in to {name}{origin} at {time}.", notice.user),
+        format!("{} logged in to {name}{origin}.", notice.user),
         Details {
             kind: Category::SuccessfulLogin,
             state: State::Info,
