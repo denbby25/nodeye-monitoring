@@ -10,6 +10,8 @@ pub use wire::MetricHistorySeries as Series;
 
 pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
 pub const STATISTICS_CAPABILITY: &str = "chart_statistics";
+pub const PROCESS_RANKINGS_CAPABILITY: &str = "process_chart_rankings";
+pub const PROCESS_CHART_LIMIT: usize = 3;
 pub const HISTORY_CONCURRENCY_FIELD: &str = "chart_history_concurrency";
 pub const HISTORY_END_FIELD: &str = "chart_history_end";
 pub const MAX_PARALLEL_HISTORY_READS: usize = 10;
@@ -68,11 +70,16 @@ pub struct Selection {
     pub gpu_id: Option<String>,
     #[serde(default)]
     pub statistics: bool,
+    #[serde(default)]
+    pub process_rankings: bool,
 }
 
 impl Selection {
     fn valid(&self) -> bool {
         if self.statistics && !self.series.supports_statistics() {
+            return false;
+        }
+        if self.process_rankings && (!self.statistics || !self.series.supports_process_rankings()) {
             return false;
         }
         match self.series {
@@ -90,6 +97,10 @@ impl Selection {
 }
 
 impl Series {
+    pub fn supports_process_rankings(self) -> bool {
+        matches!(self, Self::Cpu | Self::Memory)
+    }
+
     pub fn supports_statistics(self) -> bool {
         matches!(
             self,
@@ -339,6 +350,11 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value
             "transmit_rate": sum_rates(eligible, "transmit_rate"),
         },
     });
+    if fields == Fields::Host
+        && let Some(rankings) = sample.get("process_rankings")
+    {
+        result["process_rankings"] = rankings.clone();
+    }
     if fields == Fields::Full {
         let root = host["filesystems"].as_array().and_then(|disks| {
             disks.iter().find(|disk| disk["path"] == "/").or_else(|| {
@@ -402,7 +418,33 @@ pub fn bandwidth_interface_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-pub(crate) fn statistics_frame(bucket: wire::MetricBucket, window: &Window) -> Option<Value> {
+pub(crate) fn process_chart_rows(peaks: wire::ProcessPeaks, start: i64, end: i64) -> Vec<Value> {
+    peaks
+        .rows
+        .into_iter()
+        .take(PROCESS_CHART_LIMIT * 2)
+        .filter_map(|row| {
+            let peak = row.peak?;
+            let at = row.peak_at_millis?;
+            (row.value.is_finite()
+                && row.value >= 0.0
+                && peak.is_finite()
+                && peak > 0.0
+                && (start..end).contains(&at))
+            .then(|| {
+                json!({
+                    "pid":row.pid,"name":row.name,"average":row.value,"peak":peak,"peak_at":at
+                })
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn statistics_frame(
+    bucket: wire::MetricBucket,
+    window: &Window,
+    process_series: Option<Series>,
+) -> Option<Value> {
     let start = bucket.start_millis;
     let step = i64::from(window.step) * 1000;
     if !(window.start..window.end).contains(&start)
@@ -434,7 +476,16 @@ pub(crate) fn statistics_frame(bucket: wire::MetricBucket, window: &Window) -> O
             ])
         })
         .collect::<Vec<_>>();
-    Some(json!({"time": DateTime::from_timestamp_millis(start)?, "statistics":rows}))
+    let mut frame = json!({"time": DateTime::from_timestamp_millis(start)?, "statistics":rows});
+    if let (Some(series), Some(peaks)) = (process_series, bucket.process_rankings) {
+        let key = if series == Series::Cpu {
+            "cpu"
+        } else {
+            "memory"
+        };
+        frame["process_rankings"] = json!({(key): process_chart_rows(peaks, start, start + step)});
+    }
+    Some(frame)
 }
 
 pub fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Option<f64> {
@@ -446,6 +497,57 @@ pub fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_host_frames_include_optional_process_rankings_without_changing_metrics() {
+        let observed = DateTime::from_timestamp_millis(30_000).unwrap();
+        let mut batch = wire::MetricBatch {
+            host: Some(wire::HostMetrics {
+                cpu_percent: Some(42.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let legacy = frame(
+            &crate::telemetry::metric_data(batch.clone(), observed),
+            None,
+            Fields::Host,
+        );
+        batch.host.as_mut().unwrap().process_rankings = Some(wire::ProcessChartRankings {
+            cpu: Some(wire::ProcessPeaks {
+                rows: vec![wire::ProcessPeak {
+                    pid: 9,
+                    name: "worker".into(),
+                    value: 20.0,
+                    peak: Some(20.0),
+                    peak_at_millis: Some(30_100),
+                }],
+            }),
+            memory: Some(wire::ProcessPeaks { rows: vec![] }),
+        });
+        let sample = crate::telemetry::metric_data(batch, observed);
+        let mut updated = frame(&sample, None, Fields::Host);
+        let rankings = updated
+            .as_object_mut()
+            .unwrap()
+            .remove("process_rankings")
+            .unwrap();
+        assert_eq!(
+            rankings,
+            json!({"cpu":[{"pid":9,"name":"worker","average":20.0,"peak":20.0,"peak_at":30_100}],"memory":[]})
+        );
+        assert_eq!(updated, legacy);
+        assert!(
+            frame(&sample, None, Fields::Docker)
+                .get("process_rankings")
+                .is_none()
+        );
+        assert!(
+            frame(&sample, None, Fields::Full)
+                .get("process_rankings")
+                .is_none()
+        );
+    }
 
     #[test]
     fn scoped_history_keeps_only_the_requested_chart_measurements() {

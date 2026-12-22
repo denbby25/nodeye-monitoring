@@ -16,8 +16,12 @@ pub fn fresh(observed: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     observed >= now - TimeDelta::seconds(10)
 }
 
-pub fn metric_data(batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
-    json!({
+pub fn metric_data(mut batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
+    let rankings = batch
+        .host
+        .as_mut()
+        .and_then(|host| host.process_rankings.take());
+    let mut data = json!({
         "observed_at": observed,
         "docker_available":batch.docker_inventory_available,
         "host": batch.host.map(|host| json!({
@@ -51,7 +55,27 @@ pub fn metric_data(batch: wire::MetricBatch, observed: DateTime<Utc>) -> Value {
             "block_io":item.block_io.map(|io| json!({"read":io.read_bytes,"write":io.write_bytes})),
             "disk_io":disk_rates(item.disk_io)
         })).collect::<Vec<_>>()
-    })
+    });
+    if let Some(rankings) = rankings {
+        let at = observed.timestamp_millis();
+        let mut rows = serde_json::Map::new();
+        for (key, peaks) in [("cpu", rankings.cpu), ("memory", rankings.memory)] {
+            if let Some(peaks) = peaks {
+                rows.insert(
+                    key.into(),
+                    json!(crate::charts::process_chart_rows(
+                        peaks,
+                        at - 999,
+                        at + 1_000
+                    )),
+                );
+            }
+        }
+        if !rows.is_empty() {
+            data["process_rankings"] = Value::Object(rows);
+        }
+    }
+    data
 }
 
 fn gpu(value: wire::GpuMetrics) -> Option<Value> {

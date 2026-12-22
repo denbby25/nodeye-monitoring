@@ -110,6 +110,7 @@ struct Link {
     history: bool,
     history_series: bool,
     chart_statistics: bool,
+    process_chart_rankings: bool,
     parallel_history: bool,
     parallel_docker_history: bool,
     history_requests: HashMap<Uuid, PendingHistory>,
@@ -225,6 +226,9 @@ impl Gateway {
                 chart_statistics: hello
                     .capabilities
                     .contains(&(wire::Capability::ChartStatistics as i32)),
+                process_chart_rankings: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ProcessChartRankings as i32)),
                 parallel_history: hello
                     .capabilities
                     .contains(&(wire::Capability::ParallelMetricHistory as i32)),
@@ -658,6 +662,20 @@ impl Gateway {
             })
     }
 
+    pub fn process_chart_rankings(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| {
+                link.history
+                    && link.history_series
+                    && link.chart_statistics
+                    && link.process_chart_rankings
+                    && !*link.cancelled.borrow()
+            })
+    }
+
     pub fn history_concurrency(&self, agent: Uuid, fields: Fields) -> usize {
         self.agents
             .lock()
@@ -679,6 +697,10 @@ impl Gateway {
 
         let Window { start, end, step } = *window;
         let statistics = chart.as_ref().is_some_and(|chart| chart.statistics);
+        let process_series = chart
+            .as_ref()
+            .filter(|chart| chart.process_rankings)
+            .map(|chart| chart.series);
         let id = Uuid::new_v4();
         let (sender, mut receiver) = mpsc::channel(8);
         {
@@ -706,6 +728,13 @@ impl Gateway {
                     StatusCode::CONFLICT,
                     "statistics_unavailable",
                     "Chart statistics are unavailable.",
+                ));
+            }
+            if process_series.is_some() && !link.process_chart_rankings {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "process_rankings_unavailable",
+                    "Preloaded process rankings are unavailable.",
                 ));
             }
             let limit = if chart.is_some() {
@@ -743,6 +772,7 @@ impl Gateway {
                         series: chart.as_ref().map_or(0, |chart| chart.series.into()),
                         gpu_id: chart.as_ref().and_then(|chart| chart.gpu_id.clone()),
                         statistics,
+                        process_rankings: process_series.is_some(),
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
@@ -783,7 +813,11 @@ impl Gateway {
                     if received >= MAX_HISTORY_SAMPLES {
                         return None;
                     }
-                    frames.push(crate::charts::statistics_frame(chunk.bucket?, window)?);
+                    frames.push(crate::charts::statistics_frame(
+                        chunk.bucket?,
+                        window,
+                        process_series,
+                    )?);
                     received += 1;
                     continue;
                 }
@@ -1304,6 +1338,7 @@ mod history_tests {
                 None,
                 Some(Selection {
                     statistics: false,
+                    process_rankings: false,
                     series,
                     gpu_id: None,
                 }),
@@ -1409,6 +1444,7 @@ mod history_tests {
                 None,
                 Some(Selection {
                     statistics: false,
+                    process_rankings: false,
                     series,
                     gpu_id: None,
                 }),

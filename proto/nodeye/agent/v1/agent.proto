@@ -104,6 +104,7 @@ enum Capability {
   CAPABILITY_PROGRESSIVE_STORAGE = 28;
     CAPABILITY_SERVER_EVENTS = 29;
   CAPABILITY_CHART_STATISTICS = 30;
+  CAPABILITY_PROCESS_CHART_RANKINGS = 31;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -381,6 +382,7 @@ message ReadMetricHistory {
   MetricHistorySeries series = 6;
   optional string gpu_id = 7;
   bool statistics = 8;
+  bool process_rankings = 9;
 }
 
 message MetricHistoryChunk {
@@ -395,6 +397,7 @@ message MetricHistoryChunk {
 message MetricBucket {
   int64 start_millis = 1;
   repeated MetricStatistic rows = 2;
+  ProcessPeaks process_rankings = 3;
 }
 
 message MetricStatistic {
@@ -453,6 +456,12 @@ message HostMetrics {
   DiskRates root_disk = 9;
   repeated TemperatureSensor temperatures = 10;
   repeated GpuMetrics gpus = 11;
+  ProcessChartRankings process_rankings = 12;
+}
+
+message ProcessChartRankings {
+  ProcessPeaks cpu = 1;
+  ProcessPeaks memory = 2;
 }
 
 enum GpuMetric {
