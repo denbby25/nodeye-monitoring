@@ -109,6 +109,7 @@ struct Link {
     remove_containers: bool,
     history: bool,
     history_series: bool,
+    chart_statistics: bool,
     parallel_history: bool,
     parallel_docker_history: bool,
     history_requests: HashMap<Uuid, PendingHistory>,
@@ -221,6 +222,9 @@ impl Gateway {
                 history_series: hello
                     .capabilities
                     .contains(&(wire::Capability::MetricHistorySeries as i32)),
+                chart_statistics: hello
+                    .capabilities
+                    .contains(&(wire::Capability::ChartStatistics as i32)),
                 parallel_history: hello
                     .capabilities
                     .contains(&(wire::Capability::ParallelMetricHistory as i32)),
@@ -641,6 +645,19 @@ impl Gateway {
         }
     }
 
+    pub fn chart_statistics(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| {
+                link.history
+                    && link.history_series
+                    && link.chart_statistics
+                    && !*link.cancelled.borrow()
+            })
+    }
+
     pub fn history_concurrency(&self, agent: Uuid, fields: Fields) -> usize {
         self.agents
             .lock()
@@ -661,6 +678,7 @@ impl Gateway {
         use crate::charts::{Window, frame};
 
         let Window { start, end, step } = *window;
+        let statistics = chart.as_ref().is_some_and(|chart| chart.statistics);
         let id = Uuid::new_v4();
         let (sender, mut receiver) = mpsc::channel(8);
         {
@@ -681,6 +699,13 @@ impl Gateway {
                     StatusCode::CONFLICT,
                     "history_series_unavailable",
                     "Update the agent to load charts individually.",
+                ));
+            }
+            if statistics && !link.chart_statistics {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "statistics_unavailable",
+                    "Chart statistics are unavailable.",
                 ));
             }
             let limit = if chart.is_some() {
@@ -717,6 +742,7 @@ impl Gateway {
                         .into(),
                         series: chart.as_ref().map_or(0, |chart| chart.series.into()),
                         gpu_id: chart.as_ref().and_then(|chart| chart.gpu_id.clone()),
+                        statistics,
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
@@ -752,6 +778,14 @@ impl Gateway {
                 }
                 if chunk.done {
                     return Some(frames);
+                }
+                if statistics {
+                    if received >= MAX_HISTORY_SAMPLES {
+                        return None;
+                    }
+                    frames.push(crate::charts::statistics_frame(chunk.bucket?, window)?);
+                    received += 1;
+                    continue;
                 }
                 let mut sample = chunk.sample?;
                 let observed = when(sample.observed_at)?;
@@ -1269,6 +1303,7 @@ mod history_tests {
                 Fields::Host,
                 None,
                 Some(Selection {
+                    statistics: false,
                     series,
                     gpu_id: None,
                 }),
@@ -1373,6 +1408,7 @@ mod history_tests {
                 Fields::Docker,
                 None,
                 Some(Selection {
+                    statistics: false,
                     series,
                     gpu_id: None,
                 }),

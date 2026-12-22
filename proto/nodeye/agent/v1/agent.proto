@@ -103,6 +103,7 @@ enum Capability {
   CAPABILITY_TARGETED_VULNERABILITY_SCAN = 27;
   CAPABILITY_PROGRESSIVE_STORAGE = 28;
     CAPABILITY_SERVER_EVENTS = 29;
+  CAPABILITY_CHART_STATISTICS = 30;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -156,6 +157,8 @@ message ReadProcessPeaks {
   int64 start_millis = 1;
   int64 end_millis = 2;
   ProcessSort metric = 3;
+  bool statistics = 4;
+  bool by_peak = 5;
 }
 
 message ReadDockerEvents {}
@@ -264,6 +267,8 @@ message ProcessPeak {
   uint32 pid = 1;
   string name = 2;
   double value = 3;
+  optional double peak = 4;
+  optional int64 peak_at_millis = 5;
 }
 
 message DockerEvents {
@@ -375,6 +380,7 @@ message ReadMetricHistory {
   MetricHistoryFields fields = 5;
   MetricHistorySeries series = 6;
   optional string gpu_id = 7;
+  bool statistics = 8;
 }
 
 message MetricHistoryChunk {
@@ -382,6 +388,22 @@ message MetricHistoryChunk {
   MetricBatch sample = 2;
   bool done = 3;
   bool failed = 4;
+  MetricBucket bucket = 5;
+}
+
+// Half-open interval. Carry sums and counts so merging sparse buckets is exact.
+message MetricBucket {
+  int64 start_millis = 1;
+  repeated MetricStatistic rows = 2;
+}
+
+message MetricStatistic {
+  string id = 1;
+  optional string name = 2;
+  double sum = 3;
+  uint32 count = 4;
+  double peak = 5;
+  int64 peak_at_millis = 6;
 }
 
 message Heartbeat {

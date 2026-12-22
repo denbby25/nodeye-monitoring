@@ -9,6 +9,7 @@ use crate::{commands::View, protocol as wire};
 pub use wire::MetricHistorySeries as Series;
 
 pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
+pub const STATISTICS_CAPABILITY: &str = "chart_statistics";
 pub const HISTORY_CONCURRENCY_FIELD: &str = "chart_history_concurrency";
 pub const HISTORY_END_FIELD: &str = "chart_history_end";
 pub const MAX_PARALLEL_HISTORY_READS: usize = 10;
@@ -50,7 +51,13 @@ impl Query {
             }
             None => now,
         };
-        Some(self.range.window(end))
+        let mut window = self.range.window(end);
+        if self.chart.as_ref().is_some_and(|chart| chart.statistics) {
+            let offset = window.end.rem_euclid(30_000);
+            window.start -= offset;
+            window.end -= offset;
+        }
+        Some(window)
     }
 }
 
@@ -59,10 +66,15 @@ impl Query {
 pub struct Selection {
     pub series: Series,
     pub gpu_id: Option<String>,
+    #[serde(default)]
+    pub statistics: bool,
 }
 
 impl Selection {
     fn valid(&self) -> bool {
+        if self.statistics && !self.series.supports_statistics() {
+            return false;
+        }
         match self.series {
             Series::Unspecified => false,
             Series::GpuUtilization
@@ -78,6 +90,20 @@ impl Selection {
 }
 
 impl Series {
+    pub fn supports_statistics(self) -> bool {
+        matches!(
+            self,
+            Self::Cpu
+                | Self::Memory
+                | Self::Bandwidth
+                | Self::DiskIo
+                | Self::DockerCpu
+                | Self::DockerMemory
+                | Self::DockerNetwork
+                | Self::DockerDiskIo
+        )
+    }
+
     fn fields(self) -> Fields {
         match self {
             Self::DockerCpu | Self::DockerMemory | Self::DockerNetwork | Self::DockerDiskIo => {
@@ -367,9 +393,48 @@ pub fn bandwidth_interface(link: &Value) -> bool {
         return false;
     };
 
+    bandwidth_interface_name(name)
+}
+
+pub fn bandwidth_interface_name(name: &str) -> bool {
     !["lo", "docker", "br-", "veth", "bond", "cali"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+pub(crate) fn statistics_frame(bucket: wire::MetricBucket, window: &Window) -> Option<Value> {
+    let start = bucket.start_millis;
+    let step = i64::from(window.step) * 1000;
+    if !(window.start..window.end).contains(&start)
+        || (start - window.start) % step != 0
+        || bucket.rows.len() > 500
+    {
+        return None;
+    }
+    let rows = bucket
+        .rows
+        .into_iter()
+        .filter(|row| {
+            row.count > 0
+                && row.sum.is_finite()
+                && row.sum >= 0.0
+                && row.peak.is_finite()
+                && row.peak >= 0.0
+                && !row.id.is_empty()
+                && (start..start + step).contains(&row.peak_at_millis)
+        })
+        .map(|row| {
+            json!([
+                row.id,
+                row.name,
+                row.sum / f64::from(row.count),
+                row.peak,
+                row.peak_at_millis,
+                row.count
+            ])
+        })
+        .collect::<Vec<_>>();
+    Some(json!({"time": DateTime::from_timestamp_millis(start)?, "statistics":rows}))
 }
 
 pub fn sum_rates<'a>(links: impl Iterator<Item = &'a Value>, field: &str) -> Option<f64> {

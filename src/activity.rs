@@ -63,6 +63,12 @@ pub enum Query {
         range: Range,
         end: Option<i64>,
     },
+    ProcessStatistics {
+        metric: ProcessMetric,
+        start: i64,
+        end: i64,
+        by_peak: bool,
+    },
     DockerEvents,
     ServerEvents {
         #[serde(default)]
@@ -109,6 +115,36 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 start_millis: window.start,
                 end_millis: window.end,
                 metric: metric.into(),
+                ..Default::default()
+            })
+        }
+        Query::ProcessStatistics {
+            metric,
+            start,
+            end,
+            by_peak,
+        } => {
+            if start <= 0
+                || end <= start
+                || end - start > MAX_PROCESS_WINDOW_MILLIS
+                || end > Utc::now().timestamp_millis() + 60_000
+            {
+                return Err(Problem(
+                    http::StatusCode::BAD_REQUEST,
+                    "invalid_process_window",
+                    "Invalid process time range.",
+                ));
+            }
+            Read::ProcessPeaks(wire::ReadProcessPeaks {
+                start_millis: start,
+                end_millis: end,
+                statistics: true,
+                by_peak,
+                metric: match metric {
+                    ProcessMetric::Cpu => wire::ProcessSort::Cpu,
+                    ProcessMetric::Memory => wire::ProcessSort::Memory,
+                }
+                .into(),
             })
         }
         Query::StorageDirectory {
@@ -163,6 +199,18 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
     };
     let reply = gateway.read_activity(agent, query.clone()).await?;
     match (query, reply) {
+        (Read::ProcessPeaks(request), Reply::ProcessPeaks(peaks)) if request.statistics => {
+            Ok(json!({
+                "processes":peaks.rows.into_iter().take(PROCESS_LIMIT).filter_map(|row|{
+                    let peak = row.peak?;
+                    let at = row.peak_at_millis?;
+                    (row.value.is_finite() && row.value >= 0.0 && peak.is_finite() && peak>0.0 &&
+                        (request.start_millis..request.end_millis).contains(&at)).then(||json!({
+                        "pid":row.pid,"name":row.name,"average":row.value,"peak":peak,"peak_at":at
+                    }))
+                }).collect::<Vec<_>>()
+            }))
+        }
         (Read::ProcessPeaks(_), Reply::ProcessPeaks(peaks)) => Ok(json!({
             "processes": peaks.rows.into_iter().take(PROCESS_LIMIT)
                 .filter(|row| row.value.is_finite() && row.value > 0.0)

@@ -55,6 +55,8 @@ impl Gateway {
                 ));
             }
             if !link.activity_history
+                || (matches!(&query, wire::read_activity_history::Query::ProcessPeaks(q) if q.statistics)
+                    && !link.chart_statistics)
                 || (matches!(query, wire::read_activity_history::Query::ServerEvents(_))
                     && !link.server_events)
             {
