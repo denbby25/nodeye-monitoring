@@ -13,6 +13,23 @@ const HISTORY_FAILED: Problem = Problem(
 );
 
 impl Gateway {
+    pub fn record_events_revision(&self, agent: Uuid, revision: Option<i64>) {
+        if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent)
+            && link.server_events
+        {
+            link.server_events_revision = revision;
+        }
+    }
+
+    pub fn events_revision(&self, agent: Uuid) -> Option<i64> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .filter(|link| !*link.cancelled.borrow())
+            .and_then(|link| link.server_events_revision)
+    }
+
     pub(crate) async fn read_activity(
         &self,
         agent: Uuid,
@@ -497,6 +514,10 @@ mod tests {
             let query=serde_json::from_value(serde_json::json!({
                 "kind":"server_events","search":"ana","category":"successful_login","before":[1234,42]
             })).unwrap();
+            assert_eq!(gateway.events_revision(agent), None);
+            gateway.record_events_revision(agent, Some(17));
+            assert_eq!(gateway.events_revision(agent), supported.then_some(17));
+            assert_eq!(gateway.events_revision(Uuid::new_v4()), None);
             let read = crate::activity::read(&gateway, agent, query);
             if !supported {
                 assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");

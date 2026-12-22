@@ -386,6 +386,8 @@ message MetricHistoryChunk {
 message Heartbeat {
   google.protobuf.Timestamp sent_at = 1;
   LoginNotice login = 2;
+  // Changes after committed event batches, including updates to repeated events.
+  optional int64 server_events_revision = 3;
 }
 
 // ACK only the highest contiguous sequence durably committed for this boot.
