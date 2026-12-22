@@ -11,6 +11,8 @@ const SERVER_CONFIRMATION: TimeDelta = TimeDelta::seconds(60);
 const MAX_SAMPLE_GAP: TimeDelta = TimeDelta::seconds(4);
 pub const DEFAULT_SERVER_TIMEOUT_SECONDS: u32 = 30;
 pub const CONNECTION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Minimum interval between notifications for repeated successful logins.
+pub const SUCCESSFUL_LOGIN_COOLDOWN: TimeDelta = TimeDelta::minutes(5);
 const FAILURE_CHECKS: u8 = 3;
 const RECOVERY_CHECKS: u8 = 2;
 
