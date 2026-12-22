@@ -92,8 +92,8 @@ impl Default for Settings {
         Self {
             kind: Kind::Http,
             timeout: 5,
-            retries: 2,
-            retry_interval: 10,
+            retries: 3,
+            retry_interval: 30,
             upside_down: false,
             method: "GET".into(),
             headers: BTreeMap::new(),
@@ -131,6 +131,14 @@ impl Default for Settings {
 impl Settings {
     /// Interpret monitors saved before explicit settings were stored.
     pub fn legacy(target: &str) -> Self {
+        Self {
+            retries: 2,
+            retry_interval: 10,
+            ..Self::for_target(target)
+        }
+    }
+
+    pub fn for_target(target: &str) -> Self {
         Self {
             kind: if target.starts_with("tcp:") {
                 Kind::Tcp

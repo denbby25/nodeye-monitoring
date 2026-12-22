@@ -10,6 +10,7 @@ use uuid::Uuid;
 const SERVER_CONFIRMATION: TimeDelta = TimeDelta::seconds(60);
 const MAX_SAMPLE_GAP: TimeDelta = TimeDelta::seconds(4);
 pub const DEFAULT_SERVER_TIMEOUT_SECONDS: u32 = 30;
+pub const CONNECTION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const FAILURE_CHECKS: u8 = 3;
 const RECOVERY_CHECKS: u8 = 2;
 
@@ -38,6 +39,8 @@ pub struct Settings {
     container_prune_reminder: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vulnerabilities: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    successful_login: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -54,6 +57,7 @@ struct Threshold {
 
 impl Settings {
     pub fn normalize(&mut self) {
+        self.successful_login.get_or_insert(true);
         self.uptime.get_or_insert(true);
         self.vulnerabilities.get_or_insert(true);
         self.container_updates.get_or_insert(true);
@@ -61,13 +65,15 @@ impl Settings {
     }
 
     pub fn has_omitted_switches(&self) -> bool {
-        self.vulnerabilities.is_none()
+        self.successful_login.is_none()
+            || self.vulnerabilities.is_none()
             || self.uptime.is_none()
             || self.container_updates.is_none()
             || self.container_prune_reminder.is_none()
     }
 
     pub fn preserve_omitted(&mut self, stored: Self) {
+        self.successful_login = self.successful_login.or(stored.successful_login);
         self.uptime = self.uptime.or(stored.uptime);
         self.vulnerabilities = self.vulnerabilities.or(stored.vulnerabilities);
         self.container_updates = self.container_updates.or(stored.container_updates);
@@ -77,6 +83,10 @@ impl Settings {
         self.server_timeout_seconds = self
             .server_timeout_seconds
             .or(stored.server_timeout_seconds);
+    }
+
+    pub fn successful_login_enabled(&self) -> bool {
+        self.enabled && self.successful_login.unwrap_or(true)
     }
 
     pub fn docker_updates_enabled(&self) -> bool {
@@ -119,6 +129,7 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
+    SuccessfulLogin,
     ServerConnection,
     Cpu,
     Memory,
@@ -152,6 +163,41 @@ pub struct Details<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<Uuid>,
     pub monitor_kind: Option<&'a str>,
+}
+
+/// Only validated identity fields from the agent may enter the push outbox.
+pub fn login_alert<'a>(
+    agent: Uuid,
+    name: &str,
+    notice: &crate::protocol::LoginNotice,
+) -> Option<(String, Details<'a>)> {
+    if Uuid::parse_str(&notice.id).is_err()
+        || notice.user.is_empty()
+        || notice.user.len() > 128
+        || notice
+            .user
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let origin = notice
+        .ip
+        .parse::<std::net::IpAddr>()
+        .map(|ip| format!(" from {ip}"))
+        .unwrap_or_default();
+    let time = DateTime::from_timestamp_millis(notice.observed_at_millis)?
+        .format("%Y-%m-%d %H:%M UTC")
+        .to_string();
+    Some((
+        format!("{} logged in to {name}{origin} at {time}.", notice.user),
+        Details {
+            kind: Category::SuccessfulLogin,
+            state: State::Info,
+            target_id: Some(agent),
+            monitor_kind: None,
+        },
+    ))
 }
 
 /// Apply inbox alert switches to saved settings, including legacy uptime defaults.
@@ -412,17 +458,15 @@ struct ContainerState {
     started_at: Option<String>,
 }
 
-/// The most recent connection and telemetry timestamps seen by this evaluator.
+/// The most recent live telemetry timestamp seen by this evaluator.
 #[derive(Clone, Copy, Default)]
 pub struct ServerObservations {
-    online_at: Option<DateTime<Utc>>,
     sample_at: Option<DateTime<Utc>>,
 }
 
 pub struct ServerReading<'a> {
     pub name: &'a str,
     pub last_seen_at: DateTime<Utc>,
-    pub has_state: bool,
     pub sample: Option<&'a Value>,
     pub inventory: Option<&'a Value>,
 }
@@ -432,48 +476,8 @@ pub fn is_offline(now: DateTime<Utc>, last_seen_at: DateTime<Utc>) -> bool {
 }
 
 impl ServerState {
-    /// Advance one server's alert state from the current reading.
-    pub fn evaluate(
-        &mut self,
-        seen: &mut ServerObservations,
-        settings: &Settings,
-        date: NaiveDate,
-        now: DateTime<Utc>,
-        server: ServerReading<'_>,
-    ) -> Vec<ServerAlert> {
-        let day = AlertDay {
-            date,
-            enabled: settings.enabled,
-        };
-        let mut messages = Vec::new();
-        let offline = is_offline(now, server.last_seen_at);
-        let previous_online = seen.online_at;
-        if !server.has_state && now - server.last_seen_at >= SERVER_CONFIRMATION {
-            // Start tracking existing outages without recording them on the first day.
-            self.offline.active = true;
-            self.offline.silenced_day = Some(day.date);
-        } else if offline || is_new_observation(&mut seen.online_at, server.last_seen_at) {
-            if offline && !self.offline.active {
-                self.offline.pending_since = Some(server.last_seen_at);
-            } else if !offline
-                && previous_online.is_none_or(|last| server.last_seen_at - last >= MAX_SAMPLE_GAP)
-            {
-                self.offline.pending_since = None;
-            }
-            let at = if offline { now } else { server.last_seen_at };
-            if let Some(alert) =
-                self.offline
-                    .observe_duration(day, at, offline, settings.server_offline)
-            {
-                messages.push(alert.connection(server.name));
-            }
-        }
-        self.evaluate_telemetry(seen, settings, day, now, server, &mut messages);
-        messages
-    }
-
     /// Confirm connection changes on an independent cadence while evaluating live telemetry.
-    pub fn evaluate_hosted(
+    pub fn evaluate(
         &mut self,
         seen: &mut ServerObservations,
         settings: &Settings,
@@ -904,10 +908,10 @@ mod tests {
                 ServerReading {
                     name: "Server",
                     last_seen_at: at,
-                    has_state: true,
                     sample: Some(&sample),
                     inventory: Some(&inventory),
                 },
+                false,
             ));
             assert_eq!(messages.len(), expected);
         }

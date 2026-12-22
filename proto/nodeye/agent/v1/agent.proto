@@ -50,6 +50,7 @@ message ServerFrame {
     ScanVulnerabilities cancel_vulnerability_scan = 16;
     VulnerabilityMonitoring vulnerability_monitoring = 17;
     CancelStorageRead cancel_storage_read = 18;
+    string login_ack = 19;
   }
 }
 
@@ -101,6 +102,7 @@ enum Capability {
   CAPABILITY_REGISTRY_CREDENTIALS = 26;
   CAPABILITY_TARGETED_VULNERABILITY_SCAN = 27;
   CAPABILITY_PROGRESSIVE_STORAGE = 28;
+    CAPABILITY_SERVER_EVENTS = 29;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -146,6 +148,7 @@ message ReadActivityHistory {
     ReadProcessPeaks process_peaks = 2;
     ReadDockerEvents docker_events = 3;
     ReadStorageDirectory storage_directory = 6;
+    ReadServerEvents server_events = 7;
   }
 }
 
@@ -156,6 +159,45 @@ message ReadProcessPeaks {
 }
 
 message ReadDockerEvents {}
+
+message LoginNotice {
+  string id = 1;
+  string user = 2;
+  string ip = 3;
+  int64 observed_at_millis = 4;
+}
+
+message ReadServerEvents {
+  string search = 1;
+  string category = 2;
+  int64 before_millis = 3;
+  int64 before_id = 4;
+}
+
+message ServerEvent {
+  int64 id = 1;
+  int64 observed_at_millis = 2;
+  string category = 3;
+  string level = 4;
+  string service = 5;
+  string message = 6;
+  string ip = 7;
+  int64 occurrences = 8;
+}
+
+message ServerEvents {
+  repeated ServerEvent rows = 1;
+  bool more = 2;
+  int64 failed_logins = 3;
+  int64 blocked_ips = 4;
+  string last_login_ip = 5;
+  uint32 retention_days = 6;
+  optional bool passwords_disabled = 7;
+  optional bool root_disabled = 8;
+  optional bool keys_enabled = 9;
+  optional bool empty_passwords_disabled = 10;
+  bool collecting = 11;
+}
 
 // Reads an agent-reported mount. The directory is relative to that mount.
 message ReadStorageDirectory {
@@ -209,6 +251,7 @@ message ActivityHistory {
     ProcessPeaks process_peaks = 2;
     DockerEvents docker_events = 3;
     StoragePage storage_directory = 6;
+    ServerEvents server_events = 7;
   }
 }
 
@@ -342,6 +385,7 @@ message MetricHistoryChunk {
 
 message Heartbeat {
   google.protobuf.Timestamp sent_at = 1;
+  LoginNotice login = 2;
 }
 
 // ACK only the highest contiguous sequence durably committed for this boot.

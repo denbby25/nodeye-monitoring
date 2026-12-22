@@ -37,7 +37,10 @@ impl Gateway {
                     "Update the agent to browse storage.",
                 ));
             }
-            if !link.activity_history {
+            if !link.activity_history
+                || (matches!(query, wire::read_activity_history::Query::ServerEvents(_))
+                    && !link.server_events)
+            {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
@@ -466,6 +469,79 @@ mod tests {
             received.recv().await.unwrap().unwrap().payload,
             Some(ServerPayload::CancelStorageRead(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn server_events_check_capability_and_relay_filtered_pages() {
+        for supported in [false, true] {
+            let gateway = Gateway::default();
+            let agent = Uuid::new_v4();
+            let (commands, mut received) = mpsc::channel(1);
+            let (cancel, _cancelled) = watch::channel(false);
+            let mut capabilities = vec![wire::Capability::ActivityHistory.into()];
+            if supported {
+                capabilities.push(wire::Capability::ServerEvents.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancel,
+                    Arc::default(),
+                )
+                .unwrap();
+            let query=serde_json::from_value(serde_json::json!({
+                "kind":"server_events","search":"ana","category":"successful_login","before":[1234,42]
+            })).unwrap();
+            let read = crate::activity::read(&gateway, agent, query);
+            if !supported {
+                assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");
+                assert!(received.try_recv().is_err());
+                continue;
+            }
+            let peer = async {
+                let frame = received.recv().await.unwrap().unwrap();
+                let Some(ServerPayload::ReadActivityHistory(request)) = frame.payload else {
+                    panic!()
+                };
+                let Some(wire::read_activity_history::Query::ServerEvents(query)) = request.query
+                else {
+                    panic!()
+                };
+                assert_eq!(query.before_id, 42);
+                assert_eq!(query.category, "successful_login");
+                assert_eq!(query.search, "ana");
+                gateway
+                    .finish_activity(
+                        agent,
+                        wire::ActivityHistory {
+                            request_id: request.request_id,
+                            result: Some(wire::activity_history::Result::ServerEvents(
+                                wire::ServerEvents {
+                                    rows: vec![wire::ServerEvent {
+                                        id: 41,
+                                        observed_at_millis: 1234,
+                                        ..Default::default()
+                                    }],
+                                    more: true,
+                                    failed_logins: 8,
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    )
+                    .await;
+            };
+            let (result, ()) = tokio::join!(read, peer);
+            let result = result.unwrap();
+            assert!(result["events"][0]["ip"].is_null());
+            assert_eq!(result["next"], serde_json::json!([1234, 41]));
+            assert_eq!(result["review"]["failed_logins"], 8);
+        }
     }
 
     #[tokio::test]

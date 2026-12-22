@@ -50,6 +50,7 @@ pub fn valid_storage_request(request: &wire::ReadStorageDirectory) -> bool {
             .is_none_or(|cursor| valid_storage_name(&cursor.name))
 }
 
+pub const SERVER_EVENT_LIMIT: usize = 40;
 pub const PROCESS_LIMIT: usize = 20;
 pub const DOCKER_EVENT_LIMIT: usize = 200;
 pub const MAX_PROCESS_WINDOW_MILLIS: i64 = 30 * 86_400_000;
@@ -63,6 +64,13 @@ pub enum Query {
         end: Option<i64>,
     },
     DockerEvents,
+    ServerEvents {
+        #[serde(default)]
+        search: String,
+        #[serde(default)]
+        category: String,
+        before: Option<(i64, i64)>,
+    },
     StorageDirectory {
         mount: String,
         #[serde(default)]
@@ -128,6 +136,29 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
             }
             Read::StorageDirectory(request)
         }
+        Query::ServerEvents {
+            search,
+            category,
+            before,
+        } => {
+            if search.chars().count() > 256
+                || category.len() > 64
+                || before.is_some_and(|(ts, id)| ts <= 0 || id <= 0)
+            {
+                return Err(Problem(
+                    http::StatusCode::BAD_REQUEST,
+                    "invalid_event_query",
+                    "Invalid event search or cursor.",
+                ));
+            }
+            let (before_millis, before_id) = before.unwrap_or_default();
+            Read::ServerEvents(wire::ReadServerEvents {
+                search,
+                category,
+                before_millis,
+                before_id,
+            })
+        }
         Query::DockerEvents => Read::DockerEvents(wire::ReadDockerEvents {}),
     };
     let reply = gateway.read_activity(agent, query.clone()).await?;
@@ -140,6 +171,30 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         })),
         (Read::StorageDirectory(request), Reply::StorageDirectory(page)) => {
             storage_response(request.limit, page)
+        }
+        (Read::ServerEvents(_), Reply::ServerEvents(page)) => {
+            let rows: Vec<_> = page.rows.into_iter().take(SERVER_EVENT_LIMIT).collect();
+            let next = rows
+                .last()
+                .filter(|_| page.more)
+                .map(|e| (e.observed_at_millis, e.id));
+            Ok(json!({
+                "events":rows.into_iter().map(|e|{
+                    let mut row=json!({
+                        "id":e.id,"observed_at":e.observed_at_millis,"category":e.category,
+                        "level":e.level,"service":e.service,"message":e.message,
+                        "occurrences":e.occurrences
+                    });
+                    if !e.ip.is_empty(){row["ip"]=json!(e.ip);}
+                    row
+                }).collect::<Vec<_>>(),
+                "next":next, "collecting":page.collecting,
+                "review":{"failed_logins":page.failed_logins,"blocked_ips":page.blocked_ips,
+                    "last_login_ip":(!page.last_login_ip.is_empty()).then_some(page.last_login_ip),
+                    "retention_days":page.retention_days,"passwords_disabled":page.passwords_disabled,
+                    "root_disabled":page.root_disabled,"keys_enabled":page.keys_enabled,
+                    "empty_passwords_disabled":page.empty_passwords_disabled}
+            }))
         }
         (Read::DockerEvents(_), Reply::DockerEvents(events)) => Ok(json!({
             "events": events.rows.into_iter().take(DOCKER_EVENT_LIMIT)
