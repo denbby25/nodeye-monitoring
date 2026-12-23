@@ -437,4 +437,21 @@ mod wire_tests {
         assert!(query.window(now, Fields::Host).is_none());
         assert_eq!(query.window(now, Fields::Docker).unwrap().end, 60_000);
     }
+
+    #[test]
+    fn process_rankings_accept_progress_for_history_charts() {
+        let id = Uuid::nil();
+        let request: Request<Local> = serde_json::from_value(json!({
+            "id": id, "op": "chart_history", "agent": id, "range": "1h",
+            "progress": true, "chart": {"series": "cpu", "statistics": true, "process_rankings": true}
+        })).unwrap();
+        let Operation::Monitoring(Command::ChartHistory(query)) = request.command else {
+            panic!("expected a chart history request");
+        };
+        assert!(
+            query
+                .window(chrono::Utc::now(), crate::charts::Fields::Host)
+                .is_some()
+        );
+    }
 }

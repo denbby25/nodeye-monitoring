@@ -819,6 +819,10 @@ impl Gateway {
                         process_series,
                     )?);
                     received += 1;
+                    if let Some(progress) = &progress {
+                        progress.send(window, std::mem::take(&mut frames)).await?;
+                        flush.reset();
+                    }
                     continue;
                 }
                 let mut sample = chunk.sample?;
@@ -1574,6 +1578,120 @@ mod history_tests {
             };
             let (final_frames, ()) = tokio::join!(read, peer);
             assert!(final_frames.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_rankings_with_each_statistics_frame() {
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut received) = mpsc::channel(1);
+        let (cancel, _cancelled) = watch::channel(false);
+        gateway
+            .register(
+                agent,
+                &wire::AgentHello {
+                    capabilities: vec![
+                        wire::Capability::MetricHistory.into(),
+                        wire::Capability::MetricHistorySeries.into(),
+                        wire::Capability::ChartStatistics.into(),
+                        wire::Capability::ProcessChartRankings.into(),
+                    ],
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )
+            .unwrap();
+        let window = Window {
+            start: 30_000,
+            end: 90_000,
+            step: 30,
+        };
+        for (progressive, abandoned) in [(false, false), (true, false), (true, true)] {
+            let request = Uuid::new_v4();
+            let (sender, mut chunks) = mpsc::channel(4);
+            let (view, _) = watch::channel(());
+            let read = gateway.history(
+                agent,
+                &window,
+                None,
+                Fields::Host,
+                progressive
+                    .then(|| HistoryProgress::new(request, sender).for_view(view.subscribe())),
+                Some(Selection {
+                    series: Series::Cpu,
+                    gpu_id: None,
+                    statistics: true,
+                    process_rankings: true,
+                }),
+            );
+            let peer = async {
+                let Some(ServerPayload::ReadMetricHistory(query)) =
+                    received.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!("expected a metric history request");
+                };
+                for time in [30_000, 60_000] {
+                    let chunk = wire::MetricHistoryChunk {
+                        request_id: query.request_id.clone(),
+                        bucket: Some(wire::MetricBucket {
+                            start_millis: time,
+                            rows: vec![wire::MetricStatistic {
+                                id: "cpu".into(),
+                                sum: 60.0,
+                                count: 2,
+                                peak: 40.0,
+                                peak_at_millis: time,
+                                ..Default::default()
+                            }],
+                            process_rankings: Some(wire::ProcessPeaks {
+                                rows: vec![wire::ProcessPeak {
+                                    pid: 9,
+                                    name: "worker".into(),
+                                    value: 10.0,
+                                    peak: Some(15.0),
+                                    peak_at_millis: Some(time),
+                                }],
+                            }),
+                        }),
+                        ..Default::default()
+                    };
+                    let (_, reply) = gateway.history_sender(agent, &chunk).unwrap();
+                    reply.send(chunk).await.unwrap();
+                    if progressive && (!abandoned || time == 30_000) {
+                        let chunk = tokio::time::timeout(Duration::from_secs(1), chunks.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(chunk["id"], json!(request));
+                        assert_eq!(
+                            chunk["data"]["frames"][0]["process_rankings"]["cpu"][0]["peak_at"],
+                            time
+                        );
+                        if abandoned {
+                            view.send_replace(());
+                        }
+                    }
+                }
+                let done = wire::MetricHistoryChunk {
+                    request_id: query.request_id,
+                    done: true,
+                    ..Default::default()
+                };
+                let (_, reply) = gateway.history_sender(agent, &done).unwrap();
+                reply.send(done).await.unwrap();
+            };
+            let (frames, ()) = tokio::join!(read, peer);
+            let frames = frames.unwrap();
+            if progressive {
+                assert!(frames.is_empty());
+                assert!(chunks.try_recv().is_err());
+            } else {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[1]["process_rankings"]["cpu"][0]["peak_at"], 60_000);
+            }
         }
     }
 }

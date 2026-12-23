@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::{commands::View, protocol as wire};
@@ -31,9 +31,18 @@ pub struct Query {
 }
 
 impl Query {
+    pub fn view_scoped_progress(&self) -> bool {
+        self.progress
+            && (matches!(self.range, Range::Live)
+                || self
+                    .chart
+                    .as_ref()
+                    .is_some_and(|chart| chart.process_rankings))
+    }
+
     pub fn window(&self, now: DateTime<Utc>, fields: Fields) -> Option<Window> {
         if let Some(chart) = &self.chart {
-            if self.progress
+            if (self.progress && !chart.process_rankings)
                 || self.probe.is_some()
                 || matches!(self.range, Range::Live)
                 || fields != chart.series.fields()
@@ -311,22 +320,52 @@ pub const HISTORY_PROGRESS_CAPABILITY: &str = "chart_history_progress";
 pub struct HistoryProgress {
     request: Uuid,
     sender: mpsc::Sender<Value>,
+    view: Option<watch::Receiver<()>>,
 }
 
 impl HistoryProgress {
     pub fn new(request: Uuid, sender: mpsc::Sender<Value>) -> Self {
-        Self { request, sender }
+        Self {
+            request,
+            sender,
+            view: None,
+        }
+    }
+
+    pub fn for_view(mut self, view: watch::Receiver<()>) -> Self {
+        self.view = Some(view);
+        self
+    }
+
+    fn view_changed(&self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.has_changed().unwrap_or(true))
     }
 
     pub(crate) async fn send(&self, window: &Window, frames: Vec<Value>) -> Option<()> {
-        self.sender
-            .send(json!({
+        if self.view_changed() {
+            return Some(());
+        }
+        let permit = self.sender.reserve().await.ok()?;
+        // Keep consuming the agent's correlated replies after navigation, but
+        // don't send abandoned chart data through the client's WebSocket.
+        if self.view_changed() {
+            return Some(());
+        }
+        permit.send(json!({
                 "type": "chart_history.chunk",
                 "id": self.request,
                 "data": {"start": window.start, "end": window.end, "step": window.step, "frames": frames},
-            }))
-            .await
-            .ok()
+            }));
+        Some(())
+    }
+
+    pub async fn send_live(&self, window: &Window, frames: Vec<Value>) -> Option<()> {
+        for frame in frames {
+            self.send(window, vec![frame]).await?;
+        }
+        Some(())
     }
 }
 
