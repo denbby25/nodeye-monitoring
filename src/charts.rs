@@ -11,8 +11,10 @@ pub use wire::MetricHistorySeries as Series;
 pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
 pub const STATISTICS_CAPABILITY: &str = "chart_statistics";
 pub const PROCESS_RANKINGS_CAPABILITY: &str = "process_chart_rankings";
-/// Match the per-frame bound for Docker chart series.
-pub const PROCESS_CHART_LIMIT: usize = 500;
+/// Maximum number of ranked processes per chart measurement.
+pub const PROCESS_CHART_LIMIT: usize = crate::activity::PROCESS_LIMIT;
+/// Maximum number of ranked containers per chart measurement.
+pub const DOCKER_CHART_LIMIT: usize = 20;
 pub const HISTORY_CONCURRENCY_FIELD: &str = "chart_history_concurrency";
 pub const HISTORY_END_FIELD: &str = "chart_history_end";
 pub const MAX_PARALLEL_HISTORY_READS: usize = 10;
@@ -45,7 +47,7 @@ impl Query {
             if (self.progress && !chart.process_rankings)
                 || self.probe.is_some()
                 || matches!(self.range, Range::Live)
-                || fields != chart.series.fields()
+                || fields.scope() != chart.series.fields()
                 || !chart.valid()
             {
                 return None;
@@ -205,8 +207,7 @@ impl Series {
         }
     }
 
-    pub(crate) fn frame(self, sample: &Value, logical_cpus: Option<u32>) -> Value {
-        let fields = self.fields();
+    pub(crate) fn frame(self, sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value {
         let mut value = frame(sample, logical_cpus, fields);
         if fields == Fields::Host {
             let keys: &[&str] = match self {
@@ -232,9 +233,17 @@ pub enum Fields {
     Full,
     Host,
     Docker,
+    MobileDocker,
 }
 
 impl Fields {
+    fn scope(self) -> Self {
+        match self {
+            Self::MobileDocker => Self::Docker,
+            _ => self,
+        }
+    }
+
     pub fn for_mobile_view(view: Option<&View>) -> Self {
         match view {
             Some(View::Servers { agent: Some(_), .. }) => Self::Host,
@@ -370,10 +379,10 @@ impl HistoryProgress {
 }
 
 pub fn frame(sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value {
-    if fields == Fields::Docker {
+    if fields.scope() == Fields::Docker {
         return json!({
             "time": sample["observed_at"],
-            "containers": containers(sample, logical_cpus),
+            "containers": containers(sample, logical_cpus, fields == Fields::MobileDocker),
             "docker_available": sample["docker_available"],
         });
     }
@@ -409,18 +418,18 @@ pub fn frame(sample: &Value, logical_cpus: Option<u32>, fields: Fields) -> Value
                 .map(|link| json!([link["name"], link["receive_rate"], link["transmit_rate"]]))
                 .collect(),
         );
-        result["containers"] = Value::Array(containers(sample, logical_cpus));
+        result["containers"] = Value::Array(containers(sample, logical_cpus, false));
         result["docker_available"] = sample["docker_available"].clone();
     }
     result
 }
 
-fn containers(sample: &Value, logical_cpus: Option<u32>) -> Vec<Value> {
-    sample["containers"]
+fn containers(sample: &Value, logical_cpus: Option<u32>, ranked: bool) -> Vec<Value> {
+    let mut rows: Vec<_> = sample["containers"]
         .as_array()
         .into_iter()
         .flatten()
-        .take(500)
+        .take(if ranked { usize::MAX } else { 500 })
         .map(|container| {
             let links = container["network"].as_array().into_iter().flatten();
             json!([
@@ -441,7 +450,138 @@ fn containers(sample: &Value, logical_cpus: Option<u32>) -> Vec<Value> {
                 container["disk_io"]["write_rate"],
             ])
         })
-        .collect()
+        .collect();
+    if ranked {
+        let selected = {
+            let metrics = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row[0].as_str().unwrap_or_default(),
+                        [
+                            row[2].as_f64(),
+                            row[3].as_f64(),
+                            combined_rates(row[4].as_f64(), row[5].as_f64()),
+                            combined_rates(row[6].as_f64(), row[7].as_f64()),
+                        ],
+                    )
+                })
+                .collect::<Vec<_>>();
+            top_docker_metrics(&metrics)
+        };
+        rows = rows
+            .into_iter()
+            .zip(selected)
+            .filter_map(|(mut row, selected)| {
+                if !selected.iter().any(|&keep| keep) {
+                    return None;
+                }
+                // Preserve the positional row contract. A metric outside its own
+                // top twenty is absent even when this container ranks in another.
+                for (keep, columns) in selected.into_iter().zip([2..3, 3..4, 4..6, 6..8]) {
+                    if !keep {
+                        for column in columns {
+                            row[column] = Value::Null;
+                        }
+                    }
+                }
+                Some(row)
+            })
+            .collect();
+    }
+    rows
+}
+
+fn combined_rates(first: Option<f64>, second: Option<f64>) -> Option<f64> {
+    first.into_iter().chain(second).reduce(|a, b| a + b)
+}
+
+// CPU, memory, network and disk I/O have independent rankings.
+fn top_docker_metrics(rows: &[(&str, [Option<f64>; 4])]) -> Vec<[bool; 4]> {
+    let mut selected = vec![[false; 4]; rows.len()];
+    for metric in 0..4 {
+        let mut ordered = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (id, values))| {
+                values[metric]
+                    .filter(|value| value.is_finite())
+                    .map(|value| (index, id, value))
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(b.1)));
+        for (index, _, _) in ordered.into_iter().take(DOCKER_CHART_LIMIT) {
+            selected[index][metric] = true;
+        }
+    }
+    selected
+}
+
+/// Keep the top containers for each requested Docker history measurement on
+/// the agent. Older CPU samples may need the server's logical CPU count.
+pub fn limit_docker_history(sample: &mut wire::MetricBatch) {
+    let legacy_cpu = sample
+        .containers
+        .iter()
+        .any(|row| row.host_cpu_percent.is_none() && row.cpu_percent.is_some());
+    let selected = {
+        let metrics = sample
+            .containers
+            .iter()
+            .map(|row| {
+                let network = row.network.iter().flat_map(|network| &network.interfaces);
+                let rx = network
+                    .clone()
+                    .filter_map(|link| link.receive_bytes_per_second)
+                    .filter(|value| value.is_finite())
+                    .reduce(|a, b| a + b);
+                let tx = network
+                    .filter_map(|link| link.transmit_bytes_per_second)
+                    .filter(|value| value.is_finite())
+                    .reduce(|a, b| a + b);
+                (
+                    row.docker_id.as_str(),
+                    [
+                        row.host_cpu_percent
+                            .filter(|value| (0.0..=100.0).contains(value)),
+                        row.memory.map(|memory| memory.used_bytes as f64),
+                        combined_rates(rx, tx),
+                        row.disk_io
+                            .map(|disk| disk.read_bytes_per_second + disk.write_bytes_per_second),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+        top_docker_metrics(&metrics)
+    };
+    let mut selected = selected.into_iter();
+    sample.containers.retain_mut(|row| {
+        let keep = selected.next().expect("selection for each container");
+        if !keep[0] && !legacy_cpu {
+            row.cpu_percent = None;
+            row.host_cpu_percent = None;
+        }
+        if !keep[1] {
+            row.memory = None;
+        }
+        if !keep[2] {
+            row.network = None;
+        }
+        if !keep[3] {
+            row.disk_io = None;
+        }
+        row.cpu_percent.is_some() || row.host_cpu_percent.is_some() || keep[1] || keep[2] || keep[3]
+    });
+}
+
+/// Bound container statistics by their peak, keeping their exact sums and counts.
+pub fn limit_docker_statistics(rows: &mut Vec<wire::MetricStatistic>) {
+    if rows.len() <= DOCKER_CHART_LIMIT {
+        return;
+    }
+    rows.sort_unstable_by(|a, b| b.peak.total_cmp(&a.peak).then_with(|| a.id.cmp(&b.id)));
+    rows.truncate(DOCKER_CHART_LIMIT);
+    rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 }
 
 pub fn bandwidth_interface(link: &Value) -> bool {
@@ -462,7 +602,6 @@ pub(crate) fn process_chart_rows(peaks: wire::ProcessPeaks, start: i64, end: i64
     peaks
         .rows
         .into_iter()
-        .take(PROCESS_CHART_LIMIT)
         .filter_map(|row| {
             let peak = row.peak?;
             let at = row.peak_at_millis?;
@@ -477,6 +616,7 @@ pub(crate) fn process_chart_rows(peaks: wire::ProcessPeaks, start: i64, end: i64
                 })
             })
         })
+        .take(PROCESS_CHART_LIMIT)
         .collect()
 }
 
@@ -484,6 +624,7 @@ pub(crate) fn statistics_frame(
     bucket: wire::MetricBucket,
     window: &Window,
     process_series: Option<Series>,
+    docker: bool,
 ) -> Option<Value> {
     let start = bucket.start_millis;
     let step = i64::from(window.step) * 1000;
@@ -493,7 +634,7 @@ pub(crate) fn statistics_frame(
     {
         return None;
     }
-    let rows = bucket
+    let mut rows = bucket
         .rows
         .into_iter()
         .filter(|row| {
@@ -505,6 +646,12 @@ pub(crate) fn statistics_frame(
                 && !row.id.is_empty()
                 && (start..start + step).contains(&row.peak_at_millis)
         })
+        .collect::<Vec<_>>();
+    if docker {
+        limit_docker_statistics(&mut rows);
+    }
+    let rows = rows
+        .into_iter()
         .map(|row| {
             json!([
                 row.id,
@@ -622,7 +769,7 @@ mod tests {
         assert!(cpu.containers.is_empty());
         let data = crate::telemetry::metric_data(cpu, DateTime::UNIX_EPOCH);
         assert_eq!(
-            Series::Cpu.frame(&data, None),
+            Series::Cpu.frame(&data, None, Fields::Host),
             json!({
                 "time": data["observed_at"], "cpu": 23.0
             })
@@ -632,7 +779,7 @@ mod tests {
         Series::DockerMemory.retain(&mut docker, None);
         assert!(docker.host.is_none());
         let data = crate::telemetry::metric_data(docker, DateTime::UNIX_EPOCH);
-        let chart = Series::DockerMemory.frame(&data, None);
+        let chart = Series::DockerMemory.frame(&data, None, Fields::Docker);
         assert_eq!(
             chart["containers"][0],
             json!(["worker", null, null, 16, null, null, null, null])
@@ -665,6 +812,112 @@ mod tests {
                 "time":full["time"], "containers":full["containers"], "docker_available":true
             })
         );
+    }
+
+    #[test]
+    fn docker_charts_rank_each_metric_independently_and_keep_legacy_row_shape() {
+        let batch = wire::MetricBatch {
+            containers: (0..40)
+                .map(|i| wire::ContainerMetrics {
+                    docker_id: format!("container-{i:02}"),
+                    host_cpu_percent: Some(f64::from(i)),
+                    memory: Some(wire::MemoryMetrics {
+                        used_bytes: 40 - i as u64,
+                        capacity_bytes: 100,
+                    }),
+                    network: Some(wire::NetworkMetrics {
+                        interfaces: vec![wire::InterfaceMetrics {
+                            receive_bytes_per_second: Some(f64::from(i)),
+                            transmit_bytes_per_second: Some(1.0),
+                            ..Default::default()
+                        }],
+                    }),
+                    disk_io: Some(wire::DiskRates {
+                        read_bytes_per_second: f64::from(40 - i),
+                        write_bytes_per_second: 0.0,
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sample = crate::telemetry::metric_data(batch.clone(), DateTime::UNIX_EPOCH);
+        let chart = frame(&sample, None, Fields::MobileDocker);
+        let rows = chart["containers"].as_array().unwrap();
+        assert_eq!(rows.len(), 40);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.as_array().unwrap().len(), 8);
+            assert_eq!(row[2].is_number(), i >= 20);
+            assert_eq!(row[3].is_number(), i < 20);
+            assert_eq!(row[4].is_number(), i >= 20);
+            assert_eq!(row[5].is_number(), i >= 20);
+            assert_eq!(row[6].is_number(), i < 20);
+            assert_eq!(row[7].is_number(), i < 20);
+        }
+        assert_eq!(rows[39][2], 39.0);
+        assert_eq!(rows[0][3], 40);
+        assert_eq!(rows[39][4], 39.0);
+        assert_eq!(rows[0][6], 40.0);
+        assert_eq!(frame(&sample, None, Fields::Full)["containers"][0][2], 0.0);
+
+        let mut compacted = batch;
+        limit_docker_history(&mut compacted);
+        let compacted = crate::telemetry::metric_data(compacted, DateTime::UNIX_EPOCH);
+        assert_eq!(frame(&compacted, None, Fields::MobileDocker), chart);
+        assert_eq!(
+            frame(&sample, None, Fields::Docker)["containers"][0][2],
+            0.0
+        );
+    }
+
+    #[test]
+    fn older_agents_with_large_statistics_and_process_rankings_are_bounded() {
+        let window = Window {
+            start: 30_000,
+            end: 60_000,
+            step: 30,
+        };
+        let bucket = wire::MetricBucket {
+            start_millis: window.start,
+            rows: (1..=40)
+                .map(|i| wire::MetricStatistic {
+                    id: format!("container-{i:02}"),
+                    name: Some(format!("worker-{i}")),
+                    sum: f64::from(i),
+                    count: 2,
+                    peak: f64::from(i),
+                    peak_at_millis: window.start,
+                })
+                .collect(),
+            process_rankings: Some(wire::ProcessPeaks {
+                rows: (1..=40)
+                    .rev()
+                    .map(|i| wire::ProcessPeak {
+                        pid: i,
+                        name: format!("worker-{i}"),
+                        value: f64::from(i) / 2.0,
+                        peak: Some(f64::from(i)),
+                        peak_at_millis: Some(window.start),
+                    })
+                    .collect(),
+            }),
+        };
+        let docker = statistics_frame(bucket.clone(), &window, None, true).unwrap();
+        let rows = docker["statistics"].as_array().unwrap();
+        assert_eq!(rows.len(), DOCKER_CHART_LIMIT);
+        assert_eq!(
+            rows[0],
+            json!(["container-21", "worker-21", 10.5, 21.0, 30_000, 2])
+        );
+        assert_eq!(rows[19][0], "container-40");
+        let host = statistics_frame(bucket, &window, Some(Series::Cpu), false).unwrap();
+        let processes = host["process_rankings"]["cpu"].as_array().unwrap();
+        assert_eq!(processes.len(), PROCESS_CHART_LIMIT);
+        assert_eq!(
+            processes[0],
+            json!({"pid":40,"name":"worker-40","average":20.0,"peak":40.0,"peak_at":30_000})
+        );
+        assert_eq!(processes[19]["pid"], 21);
     }
 
     #[test]

@@ -148,7 +148,9 @@ impl Link {
         }
         match fields {
             Fields::Host if self.parallel_history => MAX_PARALLEL_HISTORY_READS,
-            Fields::Docker if self.parallel_docker_history => MAX_PARALLEL_DOCKER_HISTORY_READS,
+            Fields::Docker | Fields::MobileDocker if self.parallel_docker_history => {
+                MAX_PARALLEL_DOCKER_HISTORY_READS
+            }
             _ => 1,
         }
     }
@@ -766,13 +768,16 @@ impl Gateway {
                         fields: match fields {
                             Fields::Full => wire::MetricHistoryFields::Full,
                             Fields::Host => wire::MetricHistoryFields::Host,
-                            Fields::Docker => wire::MetricHistoryFields::Docker,
+                            Fields::Docker | Fields::MobileDocker => {
+                                wire::MetricHistoryFields::Docker
+                            }
                         }
                         .into(),
                         series: chart.as_ref().map_or(0, |chart| chart.series.into()),
                         gpu_id: chart.as_ref().and_then(|chart| chart.gpu_id.clone()),
                         statistics,
                         process_rankings: process_series.is_some(),
+                        limit_chart_rows: fields == Fields::MobileDocker,
                     })),
                 }))
                 .map_err(|_| Problem::OFFLINE)?;
@@ -817,6 +822,7 @@ impl Gateway {
                         chunk.bucket?,
                         window,
                         process_series,
+                        fields == Fields::MobileDocker,
                     )?);
                     received += 1;
                     if let Some(progress) = &progress {
@@ -834,14 +840,14 @@ impl Gateway {
                 }
                 match fields {
                     Fields::Host => sample.containers.clear(),
-                    Fields::Docker => sample.host = None,
+                    Fields::Docker | Fields::MobileDocker => sample.host = None,
                     Fields::Full => {}
                 }
                 let value = if let Some(chart) = &chart {
                     chart.series.retain(&mut sample, chart.gpu_id.as_deref());
                     chart
                         .series
-                        .frame(&metric_data(sample, observed), logical_cpus)
+                        .frame(&metric_data(sample, observed), logical_cpus, fields)
                 } else {
                     frame(&metric_data(sample, observed), logical_cpus, fields)
                 };
@@ -1516,7 +1522,7 @@ mod history_tests {
             end: 3_630_000,
             step: 30,
         };
-        for fields in [Fields::Host, Fields::Docker] {
+        for fields in [Fields::Host, Fields::Docker, Fields::MobileDocker] {
             let request = Uuid::new_v4();
             let (sender, mut chunks) = mpsc::channel(4);
             let read = gateway.history(
@@ -1533,6 +1539,7 @@ mod history_tests {
                 else {
                     panic!("expected a metric history request");
                 };
+                assert_eq!(query.limit_chart_rows, fields == Fields::MobileDocker);
                 let start = std::time::UNIX_EPOCH + Duration::from_millis(30_000);
                 let sample = wire::MetricHistoryChunk {
                     request_id: query.request_id.clone(),
@@ -1542,11 +1549,13 @@ mod history_tests {
                             cpu_percent: Some(25.0),
                             ..Default::default()
                         }),
-                        containers: vec![wire::ContainerMetrics {
-                            docker_id: "container".into(),
-                            host_cpu_percent: Some(10.0),
-                            ..Default::default()
-                        }],
+                        containers: (1..=40)
+                            .map(|i| wire::ContainerMetrics {
+                                docker_id: format!("container-{i:02}"),
+                                host_cpu_percent: Some(f64::from(i)),
+                                ..Default::default()
+                            })
+                            .collect(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1564,8 +1573,15 @@ mod history_tests {
                 let frame = &first["data"]["frames"][0];
                 if fields == Fields::Host {
                     assert_eq!(frame["cpu"], 25.0);
+                } else if fields == Fields::MobileDocker {
+                    assert_eq!(
+                        frame["containers"].as_array().unwrap().len(),
+                        crate::charts::DOCKER_CHART_LIMIT
+                    );
+                    assert_eq!(frame["containers"][0][2], 21.0);
                 } else {
-                    assert_eq!(frame["containers"][0][2], 10.0);
+                    assert_eq!(frame["containers"].as_array().unwrap().len(), 40);
+                    assert_eq!(frame["containers"][0][2], 1.0);
                 }
 
                 let finished = wire::MetricHistoryChunk {

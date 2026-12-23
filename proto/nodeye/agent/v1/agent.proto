@@ -388,6 +388,9 @@ message ReadMetricHistory {
   optional string gpu_id = 7;
   bool statistics = 8;
   bool process_rankings = 9;
+  // Return only the highest-ranked containers for each Docker chart measurement.
+  // Older agents ignore this field and the gateway applies the limit.
+  bool limit_chart_rows = 10;
 }
 
 message MetricHistoryChunk {
