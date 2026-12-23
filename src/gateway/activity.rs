@@ -13,6 +13,24 @@ const HISTORY_FAILED: Problem = Problem(
 );
 
 impl Gateway {
+    pub fn record_connections_revision(&self, agent: Uuid, revision: Option<i64>) {
+        if let Some(revision) = revision
+            && let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent)
+            && link.connections_revision.is_some()
+        {
+            link.connections_revision = Some(revision);
+        }
+    }
+
+    pub fn connections_revision(&self, agent: Uuid) -> Option<i64> {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .filter(|link| !*link.cancelled.borrow())
+            .and_then(|link| link.connections_revision)
+    }
+
     pub fn record_events_revision(&self, agent: Uuid, revision: Option<i64>) {
         if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent)
             && link.server_events
@@ -52,6 +70,17 @@ impl Gateway {
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
                     "Update the agent to browse storage.",
+                ));
+            }
+            if matches!(
+                query,
+                wire::read_activity_history::Query::NetworkConnections(_)
+            ) && link.connections_revision.is_none()
+            {
+                return Err(Problem(
+                    StatusCode::CONFLICT,
+                    "agent_upgrade_required",
+                    "Update the agent to view network connections.",
                 ));
             }
             if !link.activity_history
@@ -488,6 +517,106 @@ mod tests {
             received.recv().await.unwrap().unwrap().payload,
             Some(ServerPayload::CancelStorageRead(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn connections_require_an_opted_in_agent_and_relay_only_requested_changes() {
+        use serde_json::json;
+        for supported in [false, true] {
+            let gateway = Gateway::default();
+            let agent = Uuid::new_v4();
+            let (commands, mut received) = mpsc::channel(1);
+            let (cancel, _cancelled) = watch::channel(false);
+            let mut capabilities = vec![wire::Capability::ActivityHistory.into()];
+            if supported {
+                capabilities.push(wire::Capability::NetworkConnections.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancel,
+                    Arc::default(),
+                )
+                .unwrap();
+            gateway.record_connections_revision(agent, Some(19));
+            assert_eq!(gateway.connections_revision(agent), supported.then_some(19));
+            assert_eq!(gateway.connections_revision(Uuid::new_v4()), None);
+            let query = |fields: Value| serde_json::from_value(fields).unwrap();
+            for invalid in [
+                json!({"kind":"network_connections","seconds":0}),
+                json!({"kind":"network_connections","seconds":300,"before":12,"after":10}),
+                json!({"kind":"network_connections","seconds":300,"status":"unknown"}),
+            ] {
+                assert_eq!(
+                    crate::activity::read(&gateway, agent, query(invalid))
+                        .await
+                        .unwrap_err()
+                        .1,
+                    "invalid_connections_query"
+                );
+            }
+            let read = crate::activity::read(
+                &gateway,
+                agent,
+                query(json!({
+                    "kind":"network_connections","search":"65535","direction":"outbound",
+                    "status":"established","after":10,"seconds":3600
+                })),
+            );
+            if !supported {
+                assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");
+                assert!(received.try_recv().is_err());
+                continue;
+            }
+            let peer = async {
+                let Some(ServerPayload::ReadActivityHistory(request)) =
+                    received.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!()
+                };
+                let Some(wire::read_activity_history::Query::NetworkConnections(q)) = request.query
+                else {
+                    panic!()
+                };
+                assert_eq!(q.after, Some(10));
+                assert_eq!(q.search, "65535");
+                assert_eq!(q.direction, "outbound");
+                assert_eq!(q.status, "established");
+                gateway
+                    .finish_activity(
+                        agent,
+                        wire::ActivityHistory {
+                            request_id: request.request_id,
+                            result: Some(wire::activity_history::Result::NetworkConnections(
+                                wire::NetworkConnections {
+                                    rows: vec![wire::NetworkConnection {
+                                        id: 1,
+                                        revision: 19,
+                                        destination_port: 65535,
+                                        ..Default::default()
+                                    }],
+                                    revision: 19,
+                                    removed: vec![2],
+                                    collection: wire::ConnectionCollection::Active.into(),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    )
+                    .await;
+            };
+            let (response, ()) = tokio::join!(read, peer);
+            let response = response.unwrap();
+            assert_eq!(response["connections"][0]["destination_port"], 65535);
+            assert_eq!(response["revision"], 19);
+            assert_eq!(response["removed"], json!([2]));
+            assert!(response["error"].is_null());
+        }
     }
 
     #[tokio::test]

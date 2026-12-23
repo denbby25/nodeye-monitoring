@@ -124,6 +124,7 @@ struct Link {
     process_name_sort: bool,
     process_reads: Arc<tokio::sync::Mutex<()>>,
     process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
+    connections_revision: Option<i64>,
     server_events: bool,
     server_events_revision: Option<i64>,
     activity_history: bool,
@@ -272,6 +273,10 @@ impl Gateway {
                 progressive_storage: hello
                     .capabilities
                     .contains(&(wire::Capability::ProgressiveStorage as i32)),
+                connections_revision: hello
+                    .capabilities
+                    .contains(&(wire::Capability::NetworkConnections as i32))
+                    .then_some(0),
                 server_events_revision: None,
                 server_events: hello
                     .capabilities

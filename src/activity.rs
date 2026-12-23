@@ -50,6 +50,27 @@ pub fn valid_storage_request(request: &wire::ReadStorageDirectory) -> bool {
             .is_none_or(|cursor| valid_storage_name(&cursor.name))
 }
 
+pub const CONNECTION_LIMIT: usize = 40;
+
+pub fn valid_connections_request(q: &wire::ReadNetworkConnections) -> bool {
+    matches!(q.seconds, 300 | 3600 | 86400 | 604800)
+        && matches!(q.direction.as_str(), "" | "inbound" | "outbound")
+        && matches!(
+            q.status.as_str(),
+            "" | "pending"
+                | "established"
+                | "failed"
+                | "timed_out"
+                | "closed"
+                | "replied"
+                | "unreplied"
+        )
+        && q.search.chars().count() <= 256
+        && q.before.is_none_or(|b| b > 0)
+        && q.after.is_none_or(|a| a >= 0)
+        && !(q.before.is_some() && q.after.is_some())
+}
+
 pub const SERVER_EVENT_LIMIT: usize = 40;
 pub const PROCESS_LIMIT: usize = 20;
 pub const DOCKER_EVENT_LIMIT: usize = 200;
@@ -70,6 +91,17 @@ pub enum Query {
         by_peak: bool,
     },
     DockerEvents,
+    NetworkConnections {
+        seconds: u32,
+        #[serde(default)]
+        direction: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        search: String,
+        before: Option<i64>,
+        after: Option<i64>,
+    },
     ServerEvents {
         #[serde(default)]
         search: String,
@@ -187,6 +219,31 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
             }
             Read::StorageDirectory(request)
         }
+        Query::NetworkConnections {
+            seconds,
+            direction,
+            status,
+            search,
+            before,
+            after,
+        } => {
+            let request = wire::ReadNetworkConnections {
+                seconds,
+                direction,
+                status,
+                search,
+                before,
+                after,
+            };
+            if !valid_connections_request(&request) {
+                return Err(Problem(
+                    http::StatusCode::BAD_REQUEST,
+                    "invalid_connections_query",
+                    "Invalid connection filters or cursor.",
+                ));
+            }
+            Read::NetworkConnections(request)
+        }
         Query::ServerEvents {
             search,
             category,
@@ -234,6 +291,31 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         })),
         (Read::StorageDirectory(request), Reply::StorageDirectory(page)) => {
             storage_response(request.limit, page)
+        }
+        (Read::NetworkConnections(_), Reply::NetworkConnections(mut page)) => {
+            let error = match page.collection() {
+                wire::ConnectionCollection::Active => None,
+                wire::ConnectionCollection::PermissionDenied => {
+                    Some("Grant the agent NET_ADMIN to monitor connections.")
+                }
+                wire::ConnectionCollection::Disabled => {
+                    Some("Enable host network monitoring on the agent.")
+                }
+                wire::ConnectionCollection::Unavailable => Some(
+                    "Connection monitoring is unavailable. Check Linux conntrack on the agent.",
+                ),
+            };
+            page.rows.truncate(CONNECTION_LIMIT);
+            page.removed.truncate(CONNECTION_LIMIT);
+            let next = page
+                .rows
+                .last()
+                .filter(|_| page.more)
+                .map(|row| row.revision);
+            Ok(json!({
+                "connections": page.rows, "next": next, "revision": page.revision,
+                "floor":page.floor, "reset":page.reset,"removed":page.removed,"error":error
+            }))
         }
         (Read::ServerEvents(_), Reply::ServerEvents(page)) => {
             let rows: Vec<_> = page.rows.into_iter().take(SERVER_EVENT_LIMIT).collect();
