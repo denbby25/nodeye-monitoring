@@ -64,7 +64,7 @@ pub enum Query {
         end: Option<i64>,
     },
     ProcessStatistics {
-        metric: ProcessMetric,
+        metric: StatisticMetric,
         start: i64,
         end: i64,
         by_peak: bool,
@@ -98,6 +98,17 @@ pub struct StorageCursor {
 pub enum ProcessMetric {
     Cpu,
     Memory,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatisticMetric {
+    Cpu,
+    Memory,
+    DiskRead,
+    DiskWrite,
+    Receive,
+    Transmit,
 }
 
 pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value, Problem> {
@@ -141,8 +152,12 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 statistics: true,
                 by_peak,
                 metric: match metric {
-                    ProcessMetric::Cpu => wire::ProcessSort::Cpu,
-                    ProcessMetric::Memory => wire::ProcessSort::Memory,
+                    StatisticMetric::Cpu => wire::ProcessSort::Cpu,
+                    StatisticMetric::Memory => wire::ProcessSort::Memory,
+                    StatisticMetric::DiskRead => wire::ProcessSort::DiskRead,
+                    StatisticMetric::DiskWrite => wire::ProcessSort::DiskWrite,
+                    StatisticMetric::Receive => wire::ProcessSort::Receive,
+                    StatisticMetric::Transmit => wire::ProcessSort::Transmit,
                 }
                 .into(),
             })

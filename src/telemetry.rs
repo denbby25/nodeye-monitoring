@@ -59,7 +59,14 @@ pub fn metric_data(mut batch: wire::MetricBatch, observed: DateTime<Utc>) -> Val
     if let Some(rankings) = rankings {
         let at = observed.timestamp_millis();
         let mut rows = serde_json::Map::new();
-        for (key, peaks) in [("cpu", rankings.cpu), ("memory", rankings.memory)] {
+        for (key, peaks) in [
+            ("cpu", rankings.cpu),
+            ("memory", rankings.memory),
+            ("disk_read", rankings.disk_read),
+            ("disk_write", rankings.disk_write),
+            ("receive", rankings.receive),
+            ("transmit", rankings.transmit),
+        ] {
             if let Some(peaks) = peaks {
                 rows.insert(
                     key.into(),

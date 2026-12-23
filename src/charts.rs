@@ -525,6 +525,7 @@ mod tests {
                 }],
             }),
             memory: Some(wire::ProcessPeaks { rows: vec![] }),
+            ..Default::default()
         });
         let sample = crate::telemetry::metric_data(batch, observed);
         let mut updated = frame(&sample, None, Fields::Host);

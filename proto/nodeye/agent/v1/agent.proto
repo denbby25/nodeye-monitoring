@@ -289,6 +289,11 @@ enum ProcessSort {
   PROCESS_SORT_CPU = 1;
   PROCESS_SORT_MEMORY = 2;
   PROCESS_SORT_NAME = 3;
+  // Statistics only. These are not sort options for the process inventory.
+  PROCESS_SORT_DISK_READ = 4;
+  PROCESS_SORT_DISK_WRITE = 5;
+  PROCESS_SORT_RECEIVE = 6;
+  PROCESS_SORT_TRANSMIT = 7;
 }
 
 // Return up to ten rows from the current process snapshot, in the requested order.
@@ -462,6 +467,11 @@ message HostMetrics {
 message ProcessChartRankings {
   ProcessPeaks cpu = 1;
   ProcessPeaks memory = 2;
+  // Absent when the collector cannot attribute this resource to processes.
+  ProcessPeaks disk_read = 3;
+  ProcessPeaks disk_write = 4;
+  ProcessPeaks receive = 5;
+  ProcessPeaks transmit = 6;
 }
 
 enum GpuMetric {
