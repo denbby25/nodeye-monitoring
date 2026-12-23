@@ -11,7 +11,8 @@ pub use wire::MetricHistorySeries as Series;
 pub const HISTORY_SERIES_CAPABILITY: &str = "chart_history_series";
 pub const STATISTICS_CAPABILITY: &str = "chart_statistics";
 pub const PROCESS_RANKINGS_CAPABILITY: &str = "process_chart_rankings";
-pub const PROCESS_CHART_LIMIT: usize = 3;
+/// Match the per-frame bound for Docker chart series.
+pub const PROCESS_CHART_LIMIT: usize = 500;
 pub const HISTORY_CONCURRENCY_FIELD: &str = "chart_history_concurrency";
 pub const HISTORY_END_FIELD: &str = "chart_history_end";
 pub const MAX_PARALLEL_HISTORY_READS: usize = 10;
@@ -422,7 +423,7 @@ pub(crate) fn process_chart_rows(peaks: wire::ProcessPeaks, start: i64, end: i64
     peaks
         .rows
         .into_iter()
-        .take(PROCESS_CHART_LIMIT * 2)
+        .take(PROCESS_CHART_LIMIT)
         .filter_map(|row| {
             let peak = row.peak?;
             let at = row.peak_at_millis?;
