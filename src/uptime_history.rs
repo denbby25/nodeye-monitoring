@@ -1,6 +1,49 @@
 //! Uptime summary and history projections.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const EVENT_PAGE_SIZE: usize = 100;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventCursor {
+    pub observed_at: DateTime<Utc>,
+    pub probe: Uuid,
+}
+
+#[derive(Serialize)]
+pub struct Event {
+    pub probe: Uuid,
+    pub name: String,
+    pub observed_at: DateTime<Utc>,
+    pub timestamp: String,
+    pub status: String,
+    pub message: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct EventPage {
+    pub events: Vec<Event>,
+    pub next: Option<EventCursor>,
+}
+
+impl EventPage {
+    pub fn new(mut events: Vec<Event>) -> Self {
+        let has_more = events.len() > EVENT_PAGE_SIZE;
+        events.truncate(EVENT_PAGE_SIZE);
+        let next = if has_more {
+            events.last().map(|event| EventCursor {
+                observed_at: event.observed_at,
+                probe: event.probe,
+            })
+        } else {
+            None
+        };
+        Self { events, next }
+    }
+}
 
 #[derive(Clone, Copy, Deserialize)]
 pub enum Range {

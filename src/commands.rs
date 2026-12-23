@@ -129,6 +129,10 @@ pub enum Command {
         probe: Uuid,
         range: crate::uptime_history::Range,
     },
+    UptimeEvents {
+        probe: Option<Uuid>,
+        before: Option<crate::uptime_history::EventCursor>,
+    },
     ClearUptimeEvents {
         probe: Option<Uuid>,
     },
@@ -215,6 +219,7 @@ impl Command {
             Self::SetProbesEnabled { .. } => "set_probes_enabled",
             Self::UptimeDockerTargets { .. } => "uptime_docker_targets",
             Self::UptimeChart { .. } => "uptime_chart",
+            Self::UptimeEvents { .. } => "uptime_events",
             Self::ClearUptimeEvents { .. } => "clear_uptime_events",
             Self::RemoveProbe { .. } => "remove_probe",
             Self::AlertSettings => "alert_settings",
@@ -360,6 +365,34 @@ mod wire_tests {
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Local {
         LocalSettings { enabled: bool },
+    }
+
+    #[test]
+    fn uptime_event_pagination_preserves_existing_subscription_and_clear_commands() {
+        let id = Uuid::nil();
+        let legacy = serde_json::from_value::<Request<Local>>(json!({
+            "id": id, "op": "subscribe", "view": {"page": "uptime", "probe": id}
+        }))
+        .unwrap();
+        assert!(
+            matches!(legacy.command, Operation::Monitoring(Command::Subscribe { view: View::Uptime { probe: Some(probe) } }) if probe == id)
+        );
+        let clear = serde_json::from_value::<Request<Local>>(
+            json!({"id": id, "op": "clear_uptime_events"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            clear.command,
+            Operation::Monitoring(Command::ClearUptimeEvents { probe: None })
+        ));
+        let page = serde_json::from_value::<Request<Local>>(json!({
+            "id": id, "op": "uptime_events", "probe": id,
+            "before": {"observed_at": "2026-01-02T00:00:00.123Z", "probe": id}
+        }))
+        .unwrap();
+        assert!(
+            matches!(page.command, Operation::Monitoring(Command::UptimeEvents { probe: Some(probe), before: Some(cursor) }) if probe == id && cursor.probe == id)
+        );
     }
 
     #[test]
