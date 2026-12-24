@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".nodeye.agent.v1.NetworkConnection",
         "#[derive(serde::Serialize)]",
     );
+    prost.field_attribute(
+        ".nodeye.agent.v1.NetworkConnection.group_count",
+        "#[serde(skip_serializing_if = \"Option::is_none\")]",
+    );
     prost.skip_debug([".nodeye.agent.v1.RegistryCredential"]);
     prost.enum_attribute(
         ".nodeye.agent.v1.MetricHistorySeries",

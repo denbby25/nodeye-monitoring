@@ -52,8 +52,18 @@ pub fn valid_storage_request(request: &wire::ReadStorageDirectory) -> bool {
 
 pub const CONNECTION_LIMIT: usize = 40;
 
+pub fn connection_page_size(q: &wire::ReadNetworkConnections) -> usize {
+    q.limit
+        .map_or(CONNECTION_LIMIT, |n| n as usize)
+        .clamp(1, CONNECTION_LIMIT)
+}
+
 pub fn valid_connections_request(q: &wire::ReadNetworkConnections) -> bool {
     matches!(q.seconds, 300 | 3600 | 86400 | 604800)
+        && q.limit
+            .is_none_or(|n| (1..=CONNECTION_LIMIT as u32).contains(&n))
+        && q.group_revision
+            .is_none_or(|r| r > 0 && !q.grouped && q.after.is_none())
         && matches!(q.direction.as_str(), "" | "inbound" | "outbound")
         && matches!(
             q.status.as_str(),
@@ -94,6 +104,10 @@ pub enum Query {
     DockerEvents,
     NetworkConnections {
         seconds: u32,
+        limit: Option<u32>,
+        #[serde(default)]
+        grouped: bool,
+        group_revision: Option<i64>,
         #[serde(default)]
         direction: String,
         #[serde(default)]
@@ -240,6 +254,9 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         }
         Query::NetworkConnections {
             seconds,
+            limit,
+            grouped,
+            group_revision,
             direction,
             status,
             search,
@@ -248,6 +265,9 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         } => {
             let request = wire::ReadNetworkConnections {
                 seconds,
+                limit,
+                grouped,
+                group_revision,
                 direction,
                 status,
                 search,
@@ -326,7 +346,7 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         (Read::StorageDirectory(request), Reply::StorageDirectory(page)) => {
             storage_response(request.limit, page)
         }
-        (Read::NetworkConnections(_), Reply::NetworkConnections(mut page)) => {
+        (Read::NetworkConnections(request), Reply::NetworkConnections(mut page)) => {
             let error = match page.collection() {
                 wire::ConnectionCollection::Active => None,
                 wire::ConnectionCollection::PermissionDenied => {
@@ -339,7 +359,14 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                     "Connection monitoring is unavailable. Check Linux conntrack on the agent.",
                 ),
             };
-            page.rows.truncate(CONNECTION_LIMIT);
+            // Older agents can return a larger page. Continue from the last
+            // delivered row, including when the original page was final.
+            let size = connection_page_size(&request);
+            if page.rows.len() > size {
+                page.more = true;
+                page.reset |= request.after.is_some();
+                page.rows.truncate(size);
+            }
             page.removed.truncate(CONNECTION_LIMIT);
             let next = page
                 .rows

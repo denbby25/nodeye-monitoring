@@ -205,6 +205,9 @@ message ReadNetworkConnections {
   string search = 4;
   optional int64 before = 5;
   optional int64 after = 6;
+  optional uint32 limit = 7;
+  bool grouped = 8;
+  optional int64 group_revision = 9;
 }
 
 message NetworkConnection {
@@ -228,6 +231,7 @@ message NetworkConnection {
   // Keep the original endpoint orientation in direction for older clients.
   // When true, the initiator could not be determined.
   bool direction_unknown = 18;
+  optional uint32 group_count = 19;
 }
 
 enum ConnectionCollection {

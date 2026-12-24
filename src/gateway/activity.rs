@@ -685,6 +685,8 @@ mod tests {
                 json!({"kind":"network_connections","seconds":0}),
                 json!({"kind":"network_connections","seconds":300,"before":12,"after":10}),
                 json!({"kind":"network_connections","seconds":300,"status":"unknown"}),
+                json!({"kind":"network_connections","seconds":300,"limit":0}),
+                json!({"kind":"network_connections","seconds":300,"grouped":true,"group_revision":19}),
             ] {
                 assert_eq!(
                     crate::activity::read(&gateway, agent, query(invalid))
@@ -718,6 +720,8 @@ mod tests {
                     panic!()
                 };
                 assert_eq!(q.after, Some(10));
+                assert_eq!(q.limit, None);
+                assert!(!q.grouped);
                 assert_eq!(q.search, "65535");
                 assert_eq!(q.direction, "outbound");
                 assert_eq!(q.status, "established");
@@ -751,6 +755,7 @@ mod tests {
             assert_eq!(response["connections"][0]["destination_port"], 65535);
             assert_eq!(response["connections"][0]["direction"], "outbound");
             assert_eq!(response["connections"][0]["direction_unknown"], true);
+            assert!(response["connections"][0].get("group_count").is_none());
             assert_eq!(response["revision"], 19);
             assert_eq!(response["removed"], json!([2]));
             assert!(response["error"].is_null());
