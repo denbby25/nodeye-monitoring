@@ -133,8 +133,6 @@ struct Link {
     process_reads: Arc<tokio::sync::Mutex<()>>,
     process_request: Option<(Uuid, oneshot::Sender<wire::HostProcessPage>)>,
     connections_revision: Option<i64>,
-    connection_history: bool,
-    connection_events: bool,
     server_events: bool,
     server_events_revision: Option<i64>,
     activity_history: bool,
@@ -296,12 +294,6 @@ impl Gateway {
                     .capabilities
                     .contains(&(wire::Capability::NetworkConnections as i32))
                     .then_some(0),
-                connection_events: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ConnectionEvents as i32)),
-                connection_history: hello
-                    .capabilities
-                    .contains(&(wire::Capability::ConnectionHistory as i32)),
                 server_events_revision: None,
                 server_events: hello
                     .capabilities

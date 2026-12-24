@@ -109,8 +109,6 @@ enum Capability {
   CAPABILITY_NETWORK_CONNECTIONS = 32;
   CAPABILITY_AGENT_DATA = 33;
   CAPABILITY_AGENT_DATA_SNAPSHOT = 34;
-  CAPABILITY_CONNECTION_HISTORY = 35;
-  CAPABILITY_CONNECTION_EVENTS = 36;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -207,15 +205,6 @@ message ReadNetworkConnections {
   string search = 4;
   optional int64 before = 5;
   optional int64 after = 6;
-  // Match any recorded status in a connection's lifetime and return its timeline.
-  bool include_history = 7;
-  // Read a distinct immutable record per observation.
-  bool connection_events = 8;
-}
-
-message ConnectionObservation {
-  string status = 1;
-  int64 observed_millis = 2;
 }
 
 message NetworkConnection {
@@ -239,7 +228,6 @@ message NetworkConnection {
   // Keep the original endpoint orientation in direction for older clients.
   // When true, the initiator could not be determined.
   bool direction_unknown = 18;
-  repeated ConnectionObservation history = 19;
 }
 
 enum ConnectionCollection {

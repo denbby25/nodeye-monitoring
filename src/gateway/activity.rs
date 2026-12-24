@@ -31,22 +31,6 @@ impl Gateway {
             .and_then(|link| link.connections_revision)
     }
 
-    pub fn connection_history(&self, agent: Uuid) -> bool {
-        self.agents
-            .lock()
-            .expect("agent registry")
-            .get(&agent)
-            .is_some_and(|link| link.connection_history && !*link.cancelled.borrow())
-    }
-
-    pub fn connection_events(&self, agent: Uuid) -> bool {
-        self.agents
-            .lock()
-            .expect("agent registry")
-            .get(&agent)
-            .is_some_and(|link| link.connection_events && !*link.cancelled.borrow())
-    }
-
     pub fn record_events_revision(&self, agent: Uuid, revision: Option<i64>) {
         if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent)
             && link.server_events
@@ -92,10 +76,10 @@ impl Gateway {
                     "Update the agent to browse storage.",
                 ));
             }
-            if let wire::read_activity_history::Query::NetworkConnections(request) = &query
-                && (link.connections_revision.is_none()
-                    || (request.connection_events && !link.connection_events)
-                    || (request.include_history && !link.connection_history))
+            if matches!(
+                query,
+                wire::read_activity_history::Query::NetworkConnections(_)
+            ) && link.connections_revision.is_none()
             {
                 return Err(Problem(
                     StatusCode::CONFLICT,
@@ -672,12 +656,7 @@ mod tests {
     #[tokio::test]
     async fn connections_require_an_opted_in_agent_and_relay_only_requested_changes() {
         use serde_json::json;
-        for (supported, history, events) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, true, true),
-        ] {
+        for supported in [false, true] {
             let gateway = Gateway::default();
             let agent = Uuid::new_v4();
             let (commands, mut received) = mpsc::channel(1);
@@ -685,12 +664,6 @@ mod tests {
             let mut capabilities = vec![wire::Capability::ActivityHistory.into()];
             if supported {
                 capabilities.push(wire::Capability::NetworkConnections.into());
-            }
-            if events {
-                capabilities.push(wire::Capability::ConnectionEvents.into());
-            }
-            if history {
-                capabilities.push(wire::Capability::ConnectionHistory.into());
             }
             gateway
                 .register(
@@ -706,7 +679,6 @@ mod tests {
                 .unwrap();
             gateway.record_connections_revision(agent, Some(19));
             assert_eq!(gateway.connections_revision(agent), supported.then_some(19));
-            assert_eq!(gateway.connection_history(agent), history);
             assert_eq!(gateway.connections_revision(Uuid::new_v4()), None);
             let query = |fields: Value| serde_json::from_value(fields).unwrap();
             for invalid in [
@@ -722,30 +694,14 @@ mod tests {
                     "invalid_connections_query"
                 );
             }
-            let mut fields = json!({
+            let read = crate::activity::read(
+                &gateway,
+                agent,
+                query(json!({
                     "kind":"network_connections","search":"65535","direction":"outbound",
                     "status":"established","after":10,"seconds":3600
-            });
-            assert_eq!(gateway.connection_events(agent), events);
-            if events {
-                fields["connection_events"] = json!(true);
-            }
-            if history {
-                fields["include_history"] = json!(true);
-            } else {
-                let request = query(json!({
-                    "kind":"network_connections","seconds":3600,"include_history":true
-                }));
-                assert_eq!(
-                    crate::activity::read(&gateway, agent, request)
-                        .await
-                        .unwrap_err()
-                        .1,
-                    "agent_upgrade_required"
-                );
-                assert!(received.try_recv().is_err());
-            }
-            let read = crate::activity::read(&gateway, agent, query(fields));
+                })),
+            );
             if !supported {
                 assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");
                 assert!(received.try_recv().is_err());
@@ -765,8 +721,6 @@ mod tests {
                 assert_eq!(q.search, "65535");
                 assert_eq!(q.direction, "outbound");
                 assert_eq!(q.status, "established");
-                assert_eq!(q.include_history, history);
-                assert_eq!(q.connection_events, events);
                 gateway
                     .finish_activity(
                         agent,
@@ -780,14 +734,6 @@ mod tests {
                                         destination_port: 65535,
                                         direction: "outbound".into(),
                                         direction_unknown: true,
-                                        history: if history {
-                                            vec![wire::ConnectionObservation {
-                                                status: "established".into(),
-                                                observed_millis: 12,
-                                            }]
-                                        } else {
-                                            Vec::new()
-                                        },
                                         ..Default::default()
                                     }],
                                     revision: 19,
@@ -805,16 +751,6 @@ mod tests {
             assert_eq!(response["connections"][0]["destination_port"], 65535);
             assert_eq!(response["connections"][0]["direction"], "outbound");
             assert_eq!(response["connections"][0]["direction_unknown"], true);
-            if history {
-                assert_eq!(
-                    response["connections"][0]["history"],
-                    json!([
-                        {"status":"established","observed_millis":12}
-                    ])
-                );
-            } else {
-                assert!(response["connections"][0].get("history").is_none());
-            }
             assert_eq!(response["revision"], 19);
             assert_eq!(response["removed"], json!([2]));
             assert!(response["error"].is_null());
