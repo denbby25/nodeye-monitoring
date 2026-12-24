@@ -598,6 +598,8 @@ mod tests {
                                         id: 1,
                                         revision: 19,
                                         destination_port: 65535,
+                                        direction: "outbound".into(),
+                                        direction_unknown: true,
                                         ..Default::default()
                                     }],
                                     revision: 19,
@@ -613,6 +615,8 @@ mod tests {
             let (response, ()) = tokio::join!(read, peer);
             let response = response.unwrap();
             assert_eq!(response["connections"][0]["destination_port"], 65535);
+            assert_eq!(response["connections"][0]["direction"], "outbound");
+            assert_eq!(response["connections"][0]["direction_unknown"], true);
             assert_eq!(response["revision"], 19);
             assert_eq!(response["removed"], json!([2]));
             assert!(response["error"].is_null());
