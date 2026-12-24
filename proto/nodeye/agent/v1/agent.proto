@@ -201,6 +201,9 @@ message NetworkConnection {
   optional uint32 translated_source_port = 15;
   optional string translated_destination = 16;
   optional uint32 translated_destination_port = 17;
+  // Keep the original endpoint orientation in direction for older clients.
+  // When true, the initiator could not be determined.
+  bool direction_unknown = 18;
 }
 
 enum ConnectionCollection {
