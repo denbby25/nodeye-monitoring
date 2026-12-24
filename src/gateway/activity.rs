@@ -332,7 +332,7 @@ mod tests {
     }
     #[tokio::test]
     async fn agent_data_requires_opt_in_and_works_without_docker_inventory() {
-        for supported in [false, true] {
+        for (supported, snapshots) in [(false, false), (true, false), (true, true)] {
             let gateway = Gateway::default();
             let agent = Uuid::new_v4();
             let (commands, mut received) = mpsc::channel(1);
@@ -344,6 +344,9 @@ mod tests {
             ];
             if supported {
                 capabilities.push(wire::Capability::AgentData.into());
+            }
+            if snapshots {
+                capabilities.push(wire::Capability::AgentDataSnapshot.into());
             }
             gateway
                 .register(
@@ -357,6 +360,30 @@ mod tests {
                     Arc::default(),
                 )
                 .unwrap();
+            assert_eq!(gateway.reports_agent_data(agent), snapshots);
+            let id = Uuid::new_v4();
+            let clear = gateway.start_prune(
+                agent,
+                id,
+                wire::DockerPrune {
+                    request_id: id.to_string(),
+                    clear_agent_data: true,
+                    ..Default::default()
+                },
+            );
+            if snapshots {
+                let _receiver = clear.unwrap();
+                assert!(matches!(
+                    received.try_recv().unwrap().unwrap().payload,
+                    Some(ServerPayload::PruneDocker(wire::DockerPrune {
+                        clear_agent_data: true,
+                        history_keep_days: None,
+                        ..
+                    }))
+                ));
+                continue;
+            }
+            assert_eq!(clear.unwrap_err().1, "agent_upgrade_required");
             let read = crate::activity::read(&gateway, agent, crate::activity::Query::AgentData);
             let id = Uuid::new_v4();
             let prune = || {
@@ -396,6 +423,7 @@ mod tests {
                                     metrics: Some(wire::DatabaseUsage {
                                         rows: 123,
                                         used_bytes: 5_000_000_000,
+                                        allocated_bytes: 6_000_000_000,
                                     }),
                                     ..Default::default()
                                 },

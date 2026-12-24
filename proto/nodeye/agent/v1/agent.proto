@@ -59,6 +59,7 @@ message ServerFrame {
 message WatchTelemetry {
   uint32 interval_ms = 1;
   string time_zone = 2;
+  bool report_agent_data = 3;
 }
 
 // First frame. agent_id identifies a persistent enrollment and must match the
@@ -107,6 +108,7 @@ enum Capability {
   CAPABILITY_PROCESS_CHART_RANKINGS = 31;
   CAPABILITY_NETWORK_CONNECTIONS = 32;
   CAPABILITY_AGENT_DATA = 33;
+  CAPABILITY_AGENT_DATA_SNAPSHOT = 34;
 }
 
 // Controls hourly database refreshes independently of full scans.
@@ -164,6 +166,7 @@ message DatabaseUsage {
   // SQLite pages in use, excluding pages on the freelist.
   uint64 used_bytes = 1;
   uint64 rows = 2;
+  uint64 allocated_bytes = 3;
 }
 
 message AgentData {
@@ -499,6 +502,7 @@ message Heartbeat {
   // Changes after committed event batches, including updates to repeated events.
   optional int64 server_events_revision = 3;
   optional int64 connections_revision = 4;
+  AgentData agent_data = 5;
 }
 
 // ACK only the highest contiguous sequence durably committed for this boot.
@@ -702,6 +706,8 @@ message DockerPrune {
   // Agent history uses the existing durable prune journal. Mutually exclusive
   // with every Docker option and gated by CAPABILITY_AGENT_DATA.
   optional uint32 history_keep_days = 8;
+  // Explicitly requested by new clients only, never inferred from a missing age.
+  bool clear_agent_data = 9;
 }
 
 message DockerPruneResult {

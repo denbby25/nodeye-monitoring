@@ -13,6 +13,19 @@ use crate::{
     gateway::LiveInventory,
 };
 
+pub fn agent_data_snapshot(gateway: &crate::gateway::Gateway, mut servers: Vec<Value>) -> Value {
+    let connected = gateway.online();
+    for server in &mut servers {
+        let id = server["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let online = server["online"] == true && id.is_some_and(|id| connected.contains(&id));
+        server["online"] = json!(online);
+        server["supported"] = json!(online && id.is_some_and(|id| gateway.reports_agent_data(id)));
+    }
+    json!({"servers":servers})
+}
+
 pub fn mobile_projection(query: Option<&str>) -> bool {
     query.is_some_and(|query| query.split('&').any(|item| item == "projection=mobile"))
 }

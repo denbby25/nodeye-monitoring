@@ -202,6 +202,7 @@ impl PruneOptions {
             volumes: self.volumes,
             build_cache: self.build_cache,
             history_keep_days: None,
+            clear_agent_data: false,
         })
     }
 }

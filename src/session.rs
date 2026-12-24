@@ -108,6 +108,7 @@ pub fn watch_telemetry(
         Payload::WatchTelemetry(wire::WatchTelemetry {
             interval_ms: 1_000,
             time_zone: zone.to_owned(),
+            report_agent_data: true,
         }),
     )
 }

@@ -144,6 +144,24 @@ pub enum StatisticMetric {
     Transmit,
 }
 
+/// Cached summaries have their own contract. Keep legacy activity replies unchanged.
+pub fn agent_data_snapshot(data: wire::AgentData) -> Value {
+    let usage = |db: wire::DatabaseUsage| {
+        json!({
+            "used_bytes": db.used_bytes, "allocated_bytes": db.allocated_bytes, "rows": db.rows
+        })
+    };
+    json!({
+        "metrics": data.metrics.map(usage),
+        "events": data.events.map(usage),
+        "connections": data.connections.map(usage),
+        "chart_rows": data.chart_rows,
+        "process_samples": data.process_samples,
+        "process_spans": data.process_spans,
+        "docker_events": data.docker_events,
+    })
+}
+
 pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value, Problem> {
     let query = match query {
         Query::ProcessPeaks { metric, range, end } => {

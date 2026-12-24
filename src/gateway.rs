@@ -121,6 +121,7 @@ struct Link {
     parallel_docker_history: bool,
     history_requests: HashMap<Uuid, PendingHistory>,
     agent_data: bool,
+    agent_data_snapshot: bool,
     prune: bool,
     image_checks: bool,
     vulnerability_scan: bool,
@@ -246,6 +247,9 @@ impl Gateway {
                     .capabilities
                     .contains(&(wire::Capability::ParallelDockerMetricHistory as i32)),
                 history_requests: HashMap::new(),
+                agent_data_snapshot: hello
+                    .capabilities
+                    .contains(&(wire::Capability::AgentDataSnapshot as i32)),
                 agent_data: hello
                     .capabilities
                     .contains(&(wire::Capability::AgentData as i32))
@@ -570,6 +574,16 @@ impl Gateway {
             .is_some_and(|link| link.prune)
     }
 
+    pub fn reports_agent_data(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| {
+                link.agent_data && link.agent_data_snapshot && !*link.cancelled.borrow()
+            })
+    }
+
     pub fn prune_in_progress(&self, agent: Uuid) -> bool {
         self.agents
             .lock()
@@ -590,8 +604,9 @@ impl Gateway {
         {
             let mut agents = self.agents.lock().expect("agent registry");
             let link = agents.get_mut(&agent).ok_or(Problem::OFFLINE)?;
-            if options.history_keep_days.is_some() {
-                if !link.agent_data {
+            let history = options.history_keep_days.is_some() || options.clear_agent_data;
+            if history {
+                if !link.agent_data || (options.clear_agent_data && !link.agent_data_snapshot) {
                     return Err(AGENT_DATA_UPGRADE);
                 }
             } else if !link.prune {
@@ -608,7 +623,7 @@ impl Gateway {
             {
                 return Err(IN_PROGRESS);
             }
-            if options.history_keep_days.is_none() && !link.docker_available() {
+            if !history && !link.docker_available() {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "docker_unavailable",

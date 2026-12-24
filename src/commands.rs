@@ -39,6 +39,10 @@ pub enum Command {
         view: View,
     },
     WidgetSnapshot,
+    AgentDataSnapshot,
+    ClearAgentData {
+        agent: Uuid,
+    },
     AlertNotifications {
         after: Option<String>,
         agent: Option<Uuid>,
@@ -199,6 +203,11 @@ impl Command {
     pub fn prune_request(self, id: Uuid) -> Option<crate::protocol::DockerPrune> {
         match self {
             Self::PruneDocker { options, .. } => options.request(id),
+            Self::ClearAgentData { .. } => Some(crate::protocol::DockerPrune {
+                request_id: id.to_string(),
+                clear_agent_data: true,
+                ..Default::default()
+            }),
             Self::PruneAgentData { keep_days, .. }
                 if docker::HISTORY_KEEP_DAYS.contains(&keep_days) =>
             {
@@ -216,6 +225,8 @@ impl Command {
         match self {
             Self::Subscribe { .. } => "subscribe",
             Self::WidgetSnapshot => "widget_snapshot",
+            Self::AgentDataSnapshot => "agent_data_snapshot",
+            Self::ClearAgentData { .. } => "clear_agent_data",
             Self::AlertNotifications { .. } => "alert_notifications",
             Self::DockerCredentials => "docker_credentials",
             Self::SaveDockerCredential { .. } => "save_docker_credential",
@@ -401,7 +412,22 @@ mod wire_tests {
             command.prune_request(id)
         };
         let legacy = parse(json!({"op":"prune_docker","options":{"images":true}})).unwrap();
-        assert!(legacy.images && legacy.history_keep_days.is_none());
+        assert!(legacy.images && legacy.history_keep_days.is_none() && !legacy.clear_agent_data);
+        let clear = parse(json!({"op":"clear_agent_data"})).unwrap();
+        assert_eq!(
+            clear,
+            crate::protocol::DockerPrune {
+                request_id: id.to_string(),
+                clear_agent_data: true,
+                ..Default::default()
+            }
+        );
+        assert!(
+            serde_json::from_value::<Request<Local>>(json!({
+                "id":id,"agent":id,"op":"prune_agent_data"
+            }))
+            .is_err()
+        );
         let reply = crate::docker::prune_response(crate::protocol::DockerPruneResult {
             steps: vec![crate::protocol::DockerPruneStep {
                 resource: "images".into(),
