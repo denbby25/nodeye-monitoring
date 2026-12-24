@@ -97,6 +97,8 @@ pub enum Query {
         #[serde(default)]
         include_history: bool,
         #[serde(default)]
+        connection_events: bool,
+        #[serde(default)]
         direction: String,
         #[serde(default)]
         status: String,
@@ -243,6 +245,7 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
         Query::NetworkConnections {
             seconds,
             include_history,
+            connection_events,
             direction,
             status,
             search,
@@ -252,6 +255,7 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
             let request = wire::ReadNetworkConnections {
                 seconds,
                 include_history,
+                connection_events,
                 direction,
                 status,
                 search,

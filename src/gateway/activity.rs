@@ -39,6 +39,14 @@ impl Gateway {
             .is_some_and(|link| link.connection_history && !*link.cancelled.borrow())
     }
 
+    pub fn connection_events(&self, agent: Uuid) -> bool {
+        self.agents
+            .lock()
+            .expect("agent registry")
+            .get(&agent)
+            .is_some_and(|link| link.connection_events && !*link.cancelled.borrow())
+    }
+
     pub fn record_events_revision(&self, agent: Uuid, revision: Option<i64>) {
         if let Some(link) = self.agents.lock().expect("agent registry").get_mut(&agent)
             && link.server_events
@@ -86,6 +94,7 @@ impl Gateway {
             }
             if let wire::read_activity_history::Query::NetworkConnections(request) = &query
                 && (link.connections_revision.is_none()
+                    || (request.connection_events && !link.connection_events)
                     || (request.include_history && !link.connection_history))
             {
                 return Err(Problem(
@@ -663,7 +672,12 @@ mod tests {
     #[tokio::test]
     async fn connections_require_an_opted_in_agent_and_relay_only_requested_changes() {
         use serde_json::json;
-        for (supported, history) in [(false, false), (true, false), (true, true)] {
+        for (supported, history, events) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let gateway = Gateway::default();
             let agent = Uuid::new_v4();
             let (commands, mut received) = mpsc::channel(1);
@@ -671,6 +685,9 @@ mod tests {
             let mut capabilities = vec![wire::Capability::ActivityHistory.into()];
             if supported {
                 capabilities.push(wire::Capability::NetworkConnections.into());
+            }
+            if events {
+                capabilities.push(wire::Capability::ConnectionEvents.into());
             }
             if history {
                 capabilities.push(wire::Capability::ConnectionHistory.into());
@@ -709,6 +726,10 @@ mod tests {
                     "kind":"network_connections","search":"65535","direction":"outbound",
                     "status":"established","after":10,"seconds":3600
             });
+            assert_eq!(gateway.connection_events(agent), events);
+            if events {
+                fields["connection_events"] = json!(true);
+            }
             if history {
                 fields["include_history"] = json!(true);
             } else {
@@ -745,6 +766,7 @@ mod tests {
                 assert_eq!(q.direction, "outbound");
                 assert_eq!(q.status, "established");
                 assert_eq!(q.include_history, history);
+                assert_eq!(q.connection_events, events);
                 gateway
                     .finish_activity(
                         agent,
