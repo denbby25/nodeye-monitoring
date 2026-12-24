@@ -435,14 +435,7 @@ fn containers(sample: &Value, logical_cpus: Option<u32>, ranked: bool) -> Vec<Va
             json!([
                 container["id"],
                 container["name"],
-                container["host_cpu_percent"]
-                    .as_f64()
-                    .or_else(|| {
-                        // Earlier agent samples stored CPU usage in logical-core units.
-                        let cores = logical_cpus.filter(|count| *count > 0)?;
-                        Some(container["cpu"].as_f64()? / f64::from(cores))
-                    })
-                    .filter(|percent| (0.0..=100.0).contains(percent)),
+                container_cpu_percent(container, logical_cpus),
                 container["memory"]["used"],
                 sum_rates(links.clone(), "receive_rate"),
                 sum_rates(links, "transmit_rate"),
@@ -490,6 +483,17 @@ fn containers(sample: &Value, logical_cpus: Option<u32>, ranked: bool) -> Vec<Va
             .collect();
     }
     rows
+}
+
+pub(crate) fn container_cpu_percent(container: &Value, logical_cpus: Option<u32>) -> Option<f64> {
+    container["host_cpu_percent"]
+        .as_f64()
+        .or_else(|| {
+            // Earlier agent samples stored CPU usage in logical-core units.
+            let cores = logical_cpus.filter(|count| *count > 0)?;
+            Some(container["cpu"].as_f64()? / f64::from(cores))
+        })
+        .filter(|percent| (0.0..=100.0).contains(percent))
 }
 
 fn combined_rates(first: Option<f64>, second: Option<f64>) -> Option<f64> {

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    charts::container_cpu_percent,
     docker::{Inventory, InventoryPage},
     gateway::LiveInventory,
 };
@@ -230,6 +231,7 @@ pub fn docker_container_page(
     search: &str,
     pagination: Option<InventoryPage>,
     container: Option<&str>,
+    sample: Option<&Value>,
 ) -> Value {
     let (mut items, page) = project_container_rows(
         Some(server).zip(inventory),
@@ -239,6 +241,30 @@ pub fn docker_container_page(
         pagination,
     );
     if let Some((page, more)) = page {
+        if mobile && container.is_none() {
+            // Inventory cards need readings for their rows even outside the chart rankings.
+            let logical_cpus = inventory
+                .and_then(|inventory| inventory.data["docker_host"]["cpus"].as_u64())
+                .and_then(|count| u32::try_from(count).ok());
+            let measurements: HashMap<_, _> = sample
+                .filter(|_| server.fresh)
+                .and_then(|sample| sample["containers"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|row| Some((row["id"].as_str()?, row)))
+                .collect();
+            for item in &mut items {
+                let measurement = item["id"]
+                    .as_str()
+                    .and_then(|id| measurements.get(id))
+                    .copied()
+                    .unwrap_or(&Value::Null);
+                item["usage"] = json!({
+                    "cpu": container_cpu_percent(measurement, logical_cpus),
+                    "memory": measurement["memory"]["used"],
+                });
+            }
+        }
         return json!({"items":items,"page":page,"has_more":more});
     }
     let limited = items.len() > 500;
@@ -376,11 +402,13 @@ mod tests {
         assert_eq!(items[0]["id"], "501");
         assert!(!limited);
         let first = serde_json::from_value(json!({"page":1})).unwrap();
-        let first = docker_container_page(server, Some(&inventory), true, "", Some(first), None);
+        let first =
+            docker_container_page(server, Some(&inventory), true, "", Some(first), None, None);
         assert_eq!(first["items"].as_array().unwrap().len(), 25);
         assert_eq!(first["has_more"], true);
         let last = serde_json::from_value(json!({"page":21})).unwrap();
-        let last = docker_container_page(server, Some(&inventory), true, "", Some(last), None);
+        let last =
+            docker_container_page(server, Some(&inventory), true, "", Some(last), None, None);
         assert_eq!(last["items"].as_array().unwrap().len(), 1);
         assert_eq!(last["items"][0]["id"], "501");
         assert_eq!(last["has_more"], false);
@@ -394,6 +422,77 @@ mod tests {
             &["id", "name"],
             "cdef"
         ));
+    }
+
+    #[test]
+    fn mobile_container_page_includes_usage_outside_the_chart_rankings() {
+        use crate::charts::{Fields, frame};
+
+        let inventory = LiveInventory {
+            data: json!({
+                "docker_host":{"cpus":4},
+                "containers": (0..26).map(|id| json!({"id":format!("{id:02}"),"name":format!("worker-{id:02}")})).collect::<Vec<_>>(),
+            }),
+            resource_revision: Uuid::new_v4(),
+        };
+        let sample = json!({
+            "containers": (1..26).map(|id| json!({
+                "id":format!("{id:02}"),"cpu":id * 4,"memory":{"used":id * 1000},
+            })).collect::<Vec<_>>(),
+        });
+        let server = ContainerServer {
+            id: Uuid::new_v4(),
+            name: "server",
+            fresh: true,
+            updates: &HashMap::new(),
+        };
+        let chart = frame(&sample, Some(4), Fields::MobileDocker);
+        assert!(
+            chart["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row[0] != "01")
+        );
+        let page = serde_json::from_value(json!({"page":1})).unwrap();
+        let mobile = docker_container_page(
+            server,
+            Some(&inventory),
+            true,
+            "",
+            Some(page),
+            None,
+            Some(&sample),
+        );
+        assert_eq!(
+            mobile["items"][0]["usage"],
+            json!({"cpu":null,"memory":null})
+        );
+        assert_eq!(
+            mobile["items"][1]["usage"],
+            json!({"cpu":1.0,"memory":1000})
+        );
+        assert_eq!(mobile["has_more"], true);
+        let web = docker_container_page(
+            server,
+            Some(&inventory),
+            false,
+            "",
+            Some(page),
+            None,
+            Some(&sample),
+        );
+        assert!(web["items"][1].get("usage").is_none());
+        let legacy = docker_container_page(
+            server,
+            Some(&inventory),
+            true,
+            "",
+            None,
+            None,
+            Some(&sample),
+        );
+        assert!(legacy["items"][1].get("usage").is_none());
     }
 
     #[test]
