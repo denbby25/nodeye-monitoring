@@ -65,6 +65,10 @@ impl Gateway {
                 .get_mut(&agent)
                 .filter(|link| !*link.cancelled.borrow())
                 .ok_or(Problem::OFFLINE)?;
+            if matches!(query, wire::read_activity_history::Query::AgentData(_)) && !link.agent_data
+            {
+                return Err(AGENT_DATA_UPGRADE);
+            }
             if storage && !link.storage_directory {
                 return Err(Problem(
                     StatusCode::CONFLICT,
@@ -326,6 +330,108 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
     }
+    #[tokio::test]
+    async fn agent_data_requires_opt_in_and_works_without_docker_inventory() {
+        for supported in [false, true] {
+            let gateway = Gateway::default();
+            let agent = Uuid::new_v4();
+            let (commands, mut received) = mpsc::channel(1);
+            let (cancel, _cancelled) = watch::channel(false);
+            let mut capabilities = vec![
+                wire::Capability::ActivityHistory.into(),
+                wire::Capability::DockerPrune.into(),
+                wire::Capability::DockerPruneJournal.into(),
+            ];
+            if supported {
+                capabilities.push(wire::Capability::AgentData.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &wire::AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancel,
+                    Arc::default(),
+                )
+                .unwrap();
+            let read = crate::activity::read(&gateway, agent, crate::activity::Query::AgentData);
+            let id = Uuid::new_v4();
+            let prune = || {
+                gateway.start_prune(
+                    agent,
+                    id,
+                    wire::DockerPrune {
+                        request_id: id.to_string(),
+                        history_keep_days: Some(7),
+                        ..Default::default()
+                    },
+                )
+            };
+            if !supported {
+                assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");
+                assert_eq!(prune().unwrap_err().1, "agent_upgrade_required");
+                assert!(received.try_recv().is_err());
+                continue;
+            }
+            let (page, ()) = tokio::join!(read, async {
+                let Some(ServerPayload::ReadActivityHistory(query)) =
+                    received.recv().await.unwrap().unwrap().payload
+                else {
+                    panic!()
+                };
+                assert!(matches!(
+                    query.query,
+                    Some(wire::read_activity_history::Query::AgentData(_))
+                ));
+                gateway
+                    .finish_activity(
+                        agent,
+                        wire::ActivityHistory {
+                            request_id: query.request_id,
+                            result: Some(wire::activity_history::Result::AgentData(
+                                wire::AgentData {
+                                    metrics: Some(wire::DatabaseUsage {
+                                        rows: 123,
+                                        used_bytes: 5_000_000_000,
+                                    }),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    )
+                    .await;
+            });
+            assert_eq!(
+                page.unwrap()["metrics"],
+                serde_json::json!({"rows":123,"used_bytes":5_000_000_000_u64})
+            );
+            let receiver = prune().unwrap();
+            assert!(matches!(
+                received.try_recv().unwrap().unwrap().payload,
+                Some(ServerPayload::PruneDocker(wire::DockerPrune {
+                    history_keep_days: Some(7),
+                    ..
+                }))
+            ));
+            gateway.finish_prune(
+                agent,
+                wire::DockerPruneResult {
+                    request_id: id.to_string(),
+                    history_rows_removed: Some(42),
+                    ..Default::default()
+                },
+            );
+            let result = gateway.wait_for_prune(agent, id, receiver).await.unwrap();
+            assert_eq!(
+                crate::docker::prune_response(result),
+                serde_json::json!({"removed_rows":42,"complete":true})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn large_requested_storage_bursts_preserve_the_frame_budget() {
         let gateway = Gateway::default();

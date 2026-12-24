@@ -52,6 +52,12 @@ impl Problem {
     );
 }
 
+const AGENT_DATA_UPGRADE: Problem = Problem(
+    StatusCode::CONFLICT,
+    "agent_upgrade_required",
+    "Update the agent to manage agent data.",
+);
+
 pub const OUTCOME_UNKNOWN: Problem = Problem(
     StatusCode::SERVICE_UNAVAILABLE,
     "prune_outcome_unknown",
@@ -114,6 +120,7 @@ struct Link {
     parallel_history: bool,
     parallel_docker_history: bool,
     history_requests: HashMap<Uuid, PendingHistory>,
+    agent_data: bool,
     prune: bool,
     image_checks: bool,
     vulnerability_scan: bool,
@@ -239,6 +246,12 @@ impl Gateway {
                     .capabilities
                     .contains(&(wire::Capability::ParallelDockerMetricHistory as i32)),
                 history_requests: HashMap::new(),
+                agent_data: hello
+                    .capabilities
+                    .contains(&(wire::Capability::AgentData as i32))
+                    && hello
+                        .capabilities
+                        .contains(&(wire::Capability::DockerPruneJournal as i32)),
                 prune: hello
                     .capabilities
                     .contains(&(wire::Capability::DockerPrune as i32)),
@@ -577,7 +590,11 @@ impl Gateway {
         {
             let mut agents = self.agents.lock().expect("agent registry");
             let link = agents.get_mut(&agent).ok_or(Problem::OFFLINE)?;
-            if !link.prune {
+            if options.history_keep_days.is_some() {
+                if !link.agent_data {
+                    return Err(AGENT_DATA_UPGRADE);
+                }
+            } else if !link.prune {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "agent_upgrade_required",
@@ -591,7 +608,7 @@ impl Gateway {
             {
                 return Err(IN_PROGRESS);
             }
-            if !link.docker_available() {
+            if options.history_keep_days.is_none() && !link.docker_available() {
                 return Err(Problem(
                     StatusCode::CONFLICT,
                     "docker_unavailable",
@@ -605,7 +622,7 @@ impl Gateway {
                 .map_err(|_| Problem::OFFLINE)?;
             link.active_prune = Some((id, sender));
         }
-        log::info!("Dispatched Docker prune {id} to agent {agent}");
+        log::info!("Dispatched prune {id} to agent {agent}");
         Ok(receiver)
     }
 
@@ -616,6 +633,9 @@ impl Gateway {
         receiver: oneshot::Receiver<wire::DockerPruneResult>,
     ) -> Result<wire::DockerPruneResult, Problem> {
         if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(95), receiver).await {
+            if result.history_rows_removed.is_some() {
+                return Ok(result);
+            }
             let completed = result.steps.iter().filter(|step| step.completed).count();
             if result.rejection.is_empty() && completed == result.steps.len() && completed > 0 {
                 log::info!("Docker prune {id} on agent {agent} completed ({completed} steps)");
@@ -636,7 +656,7 @@ impl Gateway {
             link.active_prune = None;
         }
         drop(agents);
-        log::warn!("Docker prune {id} on agent {agent} did not report a result");
+        log::warn!("Prune {id} on agent {agent} did not report a result");
         Err(OUTCOME_UNKNOWN)
     }
 

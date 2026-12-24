@@ -90,6 +90,7 @@ pub enum Query {
         end: i64,
         by_peak: bool,
     },
+    AgentData,
     DockerEvents,
     NetworkConnections {
         seconds: u32,
@@ -267,10 +268,25 @@ pub async fn read(gateway: &Gateway, agent: Uuid, query: Query) -> Result<Value,
                 before_id,
             })
         }
+        Query::AgentData => Read::AgentData(wire::ReadAgentData {}),
         Query::DockerEvents => Read::DockerEvents(wire::ReadDockerEvents {}),
     };
     let reply = gateway.read_activity(agent, query.clone()).await?;
     match (query, reply) {
+        (Read::AgentData(_), Reply::AgentData(data)) => {
+            let usage =
+                |db: wire::DatabaseUsage| json!({"used_bytes":db.used_bytes,"rows":db.rows});
+            Ok(json!({
+                "metrics": data.metrics.map(usage),
+                "events": data.events.map(usage),
+                "connections": data.connections.map(usage),
+                "chart_rows":data.chart_rows,
+                "process_samples":data.process_samples,
+                "process_spans":data.process_spans,
+                "docker_events":data.docker_events,
+                "history_days":data.history_days,
+            }))
+        }
         (Read::ProcessPeaks(request), Reply::ProcessPeaks(peaks)) if request.statistics => {
             Ok(json!({
                 "processes":peaks.rows.into_iter().take(PROCESS_LIMIT).filter_map(|row|{

@@ -89,6 +89,10 @@ pub enum Command {
         pagination: Option<docker::InventoryPage>,
         container: Option<String>,
     },
+    PruneAgentData {
+        agent: Uuid,
+        keep_days: u32,
+    },
     PruneDocker {
         agent: Uuid,
         options: docker::PruneOptions,
@@ -192,6 +196,22 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn prune_request(self, id: Uuid) -> Option<crate::protocol::DockerPrune> {
+        match self {
+            Self::PruneDocker { options, .. } => options.request(id),
+            Self::PruneAgentData { keep_days, .. }
+                if docker::HISTORY_KEEP_DAYS.contains(&keep_days) =>
+            {
+                Some(crate::protocol::DockerPrune {
+                    request_id: id.to_string(),
+                    history_keep_days: Some(keep_days),
+                    ..Default::default()
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Subscribe { .. } => "subscribe",
@@ -207,6 +227,7 @@ impl Command {
             Self::CancelStorage { .. } => "cancel_storage",
             Self::HostProcesses { .. } => "host_processes",
             Self::DockerInventory { .. } => "docker_inventory",
+            Self::PruneAgentData { .. } => "prune_agent_data",
             Self::PruneDocker { .. } => "prune_docker",
             Self::PrepareServer => "prepare_server",
             Self::AddServer { .. } => "add_server",
@@ -365,6 +386,48 @@ mod wire_tests {
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Local {
         LocalSettings { enabled: bool },
+    }
+
+    #[test]
+    fn history_pruning_is_separate_from_legacy_docker_requests() {
+        let id = Uuid::new_v4();
+        let parse = |mut payload: Value| {
+            payload["id"] = json!(id);
+            payload["agent"] = json!(id);
+            let request: Request<Local> = serde_json::from_value(payload).unwrap();
+            let Operation::Monitoring(command) = request.command else {
+                panic!()
+            };
+            command.prune_request(id)
+        };
+        let legacy = parse(json!({"op":"prune_docker","options":{"images":true}})).unwrap();
+        assert!(legacy.images && legacy.history_keep_days.is_none());
+        let reply = crate::docker::prune_response(crate::protocol::DockerPruneResult {
+            steps: vec![crate::protocol::DockerPruneStep {
+                resource: "images".into(),
+                completed: true,
+                removed: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            reply,
+            json!({"rejection":null,"steps":[{"resource":"images","completed":true,
+            "removed":true,"reclaimed_bytes":0,"storage_reduction_bytes":null}]})
+        );
+        for days in [0, 2, 365] {
+            assert!(parse(json!({"op":"prune_agent_data","keep_days":days})).is_none());
+        }
+        let history = parse(json!({"op":"prune_agent_data","keep_days":7})).unwrap();
+        assert_eq!(
+            history,
+            crate::protocol::DockerPrune {
+                request_id: id.to_string(),
+                history_keep_days: Some(7),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

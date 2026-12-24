@@ -201,11 +201,17 @@ impl PruneOptions {
             networks: self.networks,
             volumes: self.volumes,
             build_cache: self.build_cache,
+            history_keep_days: None,
         })
     }
 }
 
+pub const HISTORY_KEEP_DAYS: [u32; 3] = [1, 7, 14];
+
 pub fn prune_response(result: DockerPruneResult) -> Value {
+    if let Some(rows) = result.history_rows_removed {
+        return json!({"removed_rows": rows, "complete": result.rejection.is_empty()});
+    }
     json!({
         "rejection": (!result.rejection.is_empty()).then_some(result.rejection),
         "steps": result.steps.into_iter().take(5).map(|step| json!({
@@ -248,10 +254,13 @@ pub fn process_page(page: wire::HostProcessPage, name_sort_available: bool) -> V
 }
 
 pub fn prune_removed_resources(result: &DockerPruneResult) -> bool {
-    result
-        .steps
-        .iter()
-        .any(|step| step.completed && step.removed)
+    match result.history_rows_removed {
+        Some(rows) => rows > 0,
+        None => result
+            .steps
+            .iter()
+            .any(|step| step.completed && step.removed),
+    }
 }
 
 pub fn operation_description(action: &str) -> &'static str {
